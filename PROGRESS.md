@@ -20,7 +20,7 @@ no Step 1.4.
 
 | Phase | Goal | Status |
 |---|---|---|
-| 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | In progress — next: **Step 1.9** |
+| 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | In progress — next: **Step 1.13** |
 | 2 | MCP client that discovers and calls the tools | Not started |
 
 ## Key decisions
@@ -373,11 +373,202 @@ user's account), which is why it lives here and not in the schema.
 
 ---
 
-## Step 1.9 — `add_expense` tool ⏳ next
+## Step 1.9 — `add_expense` tool ✅
 
-**Goal:** the first MCP tool in `tools/add_expense.py`: take the arguments (typed with the
-schema's field types so clients see the rules), call `expense_service.add_expense`, return the
-created expense, and turn `ExpenseError` into an MCP error result.
+**Goal:** the first MCP code: expose "add an expense" as an MCP tool. The tool is a thin
+adapter: MCP arguments in → service → MCP result out. No business or storage logic.
+
+**What we did:** `register_add_expense_tool(server)` in `tools/add_expense.py` registers the
+tool on a given `MCPServer` with `@server.tool(...)`:
+
+- **Name and description:** `add_expense`, "Record a new expense. Dates use DD-MM-YYYY and can't
+  be in the future…". The description is what an LLM reads to decide when and how to call it.
+- **Parameters** typed with the schema's field types (`Amount`, `Description`, `ExpenseDate`,
+  plus the enums). The SDK turns them into the tool's **input JSON Schema** and validates every
+  call against them *before* our function runs.
+- **Return type `Expense`:** the SDK sends it back twice: as JSON text (`content`) and as
+  structured data (`structuredContent`), and advertises an **output schema** in `tools/list`.
+- **Annotations** (hints for clients): not read-only, not destructive, not idempotent (calling
+  twice creates two expenses), closed world (only our own storage).
+- **Errors:** the service's `ExpenseError` is re-raised as the SDK's `ToolError`.
+
+**How SDK v2 reports tool failures** (read from the SDK source):
+
+| What happened | Client receives (`is_error=True`) | Server keeps running? |
+|---|---|---|
+| arguments fail the input schema | `Error executing tool add_expense: 1 validation error … <field> <reason>` | yes |
+| tool raises `ToolError` (an expected refusal) | `Error executing tool add_expense: <our message>` | yes |
+| tool raises anything else (a bug/crash) | only `Error executing tool add_expense`. Details stay in the server log, never leaked | yes |
+
+**Verified** through a real MCP client connected in memory (`mcp.Client(server)`):
+
+| Call | Result |
+|---|---|
+| `tools/list` | `add_expense` with description, annotations, input schema (types, `exclusiveMinimum: 0`, `minLength`/`maxLength`, enums, DD-MM-YYYY pattern + example) and output schema |
+| valid expense | success; returns the expense with generated `id`, date `29-11-2026`, UTC `created_at` |
+| date `25-12-2026` | error: `Expense date 25-12-2026 is in the future (today is 01-12-2026)` |
+| amount `-100` | error: `amount: Input should be greater than 0` |
+| date `2026-11-29` | error: `Date must be a real date in DD-MM-YYYY format` |
+| missing description | error: `description: Field required` |
+| extra argument `id: "x"` | **ignored**, expense created with a generated id (see note) |
+
+**Note on extra arguments:** the SDK ignores unknown arguments and has no option to reject
+them. That's safe here, because the tool only passes the five known fields to the service, so a
+client-supplied `id` can never reach storage. The strict `extra="forbid"` in the input models
+(1.6) still protects the service when it's called directly.
+
+**Key idea:** the same Python types do three jobs: runtime validation, the JSON Schema clients
+discover through `tools/list`, and editor type checking.
+
+**Files:** `src/expense_tracker/tools/add_expense.py`.
+
+**Used by:** server setup (1.13), which calls `register_add_expense_tool(server)`.
+
+**To change:**
+- Better tool selection by an LLM: improve the `description` and parameter descriptions.
+- Different response shape (e.g. `{"success": true, "expense": …}` like the original plan): change
+  the return type to a small wrapper model.
+
+---
+
+## Step 1.10 — `get_expenses` tool ✅
+
+**Goal:** a tool that lists every expense. No arguments, never changes data.
+
+**What we did:** `register_get_expenses_tool(server)` in `tools/get_expenses.py`:
+
+- **No parameters:** input schema is an empty object; clients call it with `{}`.
+- **Annotations:** `read_only_hint=True`, `idempotent_hint=True`. The safest kind of tool:
+  clients may call or retry it freely.
+- **Response model `ExpenseList`:** `{"expenses": [...], "count": N}`, oldest first.
+- No `ToolError` handling: the service can't refuse this request. A crash would still be caught
+  by the SDK as a generic tool error.
+
+**Problem found and fixed:** the first version returned `list[Expense]` directly. Testing showed
+the SDK then sends **one text block per expense**, and **no text at all for an empty list**. A
+client that reads only the text (common for LLM hosts) would see nothing instead of "no
+expenses". Wrapping the list in one object gives exactly one text block every time.
+
+**Verified** through an in-memory MCP client:
+
+| Call | Result |
+|---|---|
+| `tools/list` | empty input schema; output schema with `expenses` and `count` |
+| no expenses | 1 text block: `{"expenses": [], "count": 0}` |
+| after adding Dinner, Taxi | 1 text block, `count: 2`, order Dinner → Taxi, dates `29-11-2026` |
+| call again | identical answer (idempotent) |
+
+**Key idea:** test what the client actually *receives*, not just what the function returns. The
+SDK's conversion of return values (list vs object, empty vs not) changes what a client sees.
+
+**Files:** `src/expense_tracker/tools/get_expenses.py`.
+
+**Used by:** server setup (1.13).
+
+**To change:**
+- Filtering (e.g. by category or date range): add optional parameters here, and a matching
+  method in the service and repository.
+- Large lists: add `limit` / `offset` parameters so responses stay small for LLMs.
+
+---
+
+## Step 1.11 — `update_expense` tool ✅
+
+**Goal:** a tool that changes one or more fields of an existing expense ("partial update").
+
+**What we did:** `register_update_expense_tool(server)` in `tools/update_expense.py`:
+
+- **Parameters:** `id` (required, UUID) plus `amount`, `category`, `description`,
+  `payment_method`, `expense_date`, all optional (default `None` = leave unchanged). Given
+  values follow the same rules as `add_expense`. Unlike the original plan, every user field can
+  be updated.
+- **Annotations:** `destructive_hint=True` (old values are overwritten and can't be
+  recovered), `idempotent_hint=True` (the same update twice gives the same result).
+- **Two layers of error handling:**
+  1. Building `UpdateExpenseInput` can fail with "no fields given". That check runs *inside* our
+     function, after the SDK's argument validation, so we catch the `ValidationError` and raise
+     `ToolError` ourselves. Otherwise the SDK would treat it as a crash and send only a generic
+     error.
+  2. The service's `ExpenseError` (not found, future date) → `ToolError` with its message.
+- Returns the updated `Expense`.
+
+**Verified** through an in-memory MCP client:
+
+| Call | Result |
+|---|---|
+| `tools/list` | only `id` required; 6 parameters; destructive + idempotent hints |
+| amount 950 + description | updated; other fields unchanged |
+| category, payment method, date | updated (fields the original plan couldn't change) |
+| same update again | same result (idempotent) |
+| only `id`, no fields | error: `Provide at least one field to update` |
+| date `25-12-2026` | error: future date |
+| amount `0` / category `PIZZA` / id `abc` / no `id` | error: argument validation, naming the field |
+| unknown UUID | error: `Expense not found: <id>` |
+| extra `created_at` + amount | amount updated, `created_at` ignored |
+| final check via `get_expenses` | latest values stored; `id` and `created_at` unchanged |
+
+**Key idea:** "optional" needs a value that means "not given". Here it's `None`, so an update
+can't set a field *to* empty. That's fine, since no field may be empty anyway.
+
+**Files:** `src/expense_tracker/tools/update_expense.py`.
+
+**Used by:** server setup (1.13).
+
+**To change:**
+- New updatable field: add an optional parameter here and pass it into `UpdateExpenseInput`
+  (after adding it to the model and schema, Steps 1.5–1.6).
+
+---
+
+## Step 1.12 — `delete_expense` tool ✅
+
+**Goal:** a tool that permanently removes one expense by id.
+
+**What we did:** `register_delete_expense_tool(server)` in `tools/delete_expense.py`:
+
+- **Parameter:** `id` (required, UUID).
+- **Response model `DeleteResult`:** `{"deleted": true, "id": "<id>"}`, a structured
+  confirmation like the other tools, echoing the id so the caller can check it was the right one.
+- **Annotations:** `destructive_hint=True`, `idempotent_hint=True` (repeating it has no further
+  effect on the data; the second call just reports "not found").
+- **Description** says plainly: "This cannot be undone."
+- The service's `ExpenseNotFoundError` → `ToolError` with its message.
+
+**Safety (from the plan's note):** the server can only *describe* a tool as destructive. It's
+the MCP client's (host app's) job to ask the user before calling it, and `destructive_hint` is
+the signal for that. A real finance app would also need user authorization, not just a valid
+id. That comes with multi-user support later.
+
+**Verified** through an in-memory MCP client:
+
+| Call | Result |
+|---|---|
+| `tools/list` | `id` required; output `deleted`, `id`; destructive + idempotent hints |
+| delete "Dinner" (of Dinner, Lunch) | `{"deleted": true, "id": …}`; `get_expenses` then shows only Lunch |
+| delete the same id again | error: `Expense not found: <id>` |
+| unknown UUID | error: `Expense not found: <id>` |
+| id `not-a-uuid` / no id | error: argument validation |
+| final check | Lunch untouched |
+
+**Key idea:** annotations are how a server tells clients *how risky* a tool is. All four tools now
+form a clear risk ladder: `get_expenses` (read-only) → `add_expense` (adds) → `update_expense`
+(overwrites) → `delete_expense` (removes).
+
+**Files:** `src/expense_tracker/tools/delete_expense.py`.
+
+**Used by:** server setup (1.13).
+
+**To change:**
+- "Soft delete" (recoverable): add a `deleted_at` field to `Expense`, have the repository set it
+  instead of removing the expense, and hide deleted expenses in `find_all()`. The tool itself
+  wouldn't change.
+
+---
+
+## Step 1.13 — Create the MCP server ⏳ next
+
+**Goal:** `server/mcp_server.py`: create the one `MCPServer` (name, version, instructions for
+clients) and call the four `register_*_tool` functions.
 
 ---
 
@@ -385,8 +576,7 @@ created expense, and turn `ExpenseError` into an MCP error result.
 
 | Step | What |
 |---|---|
-| 1.10–1.12 | `get_expenses`, `update_expense`, `delete_expense` tools |
-| 1.13–1.14 | Server setup + stdio entry point |
+| 1.14 | stdio entry point (`__main__.py`) |
 | 1.15–1.16 | Run the server |
 | 1.17–1.22 | Test with MCP Inspector |
 | 1.P10 | Failure testing |
