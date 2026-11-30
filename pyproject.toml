@@ -5,6 +5,7 @@ description = "Expense Tracker MCP server (Phase 1)"
 requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=2.3,<3",
+    "tzdata",  # time-zone database; Windows has none built in (needed for Asia/Kolkata)
 ]
 
 [build-system]

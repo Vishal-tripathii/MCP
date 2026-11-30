@@ -20,7 +20,7 @@ no Step 1.4.
 
 | Phase | Goal | Status |
 |---|---|---|
-| 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | In progress — next: **Step 1.8** |
+| 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | In progress — next: **Step 1.9** |
 | 2 | MCP client that discovers and calls the tools | Not started |
 
 ## Key decisions
@@ -309,11 +309,75 @@ service, tools and schemas don't change.
 
 ---
 
-## Step 1.8 — Expense service ⏳ next
+## Step 1.8 — Expense service ✅
 
-**Goal:** business logic in `services/expense_service.py`, between tools and repository:
-reject future expense dates using "today" in `Asia/Kolkata` (configurable, needs `tzdata`), and
-turn "not found" into a clear error for the tools.
+**Goal:** the business rules, between tools and repository. Knows nothing about MCP.
+
+```text
+tool:       "the client asked to add this expense"
+service:    "is that allowed?"   (rules that depend on context, like today's date)
+repository: "store it"
+```
+
+**What we did:**
+- Added `tzdata` to `pyproject.toml` (Windows has no built-in time-zone database) and reinstalled.
+- `ExpenseService` in `services/expense_service.py`:
+
+  | Method | Rule | On failure |
+  |---|---|---|
+  | `add_expense(data)` | expense date can't be after today | `FutureExpenseDateError` |
+  | `get_expenses()` | none | never fails; empty list if no expenses |
+  | `update_expense(id, data)` | if the date changes, it can't be after today; ID must exist | `FutureExpenseDateError` / `ExpenseNotFoundError` |
+  | `delete_expense(id)` | ID must exist | `ExpenseNotFoundError` |
+
+- **"Today" uses the user's time zone:** `today()` takes the current UTC time and converts it
+  to `Asia/Kolkata` before taking the date. Change it with the `EXPENSE_TIMEZONE` environment
+  variable; an invalid name fails at startup with a clear message.
+- **The clock is a parameter** (default: real UTC time), so tests can pretend it's any moment.
+- **Errors:** all inherit from `ExpenseError` and carry a user-readable message, e.g.
+  `Expense date 01-12-2026 is in the future (today is 30-11-2026)`. Tools (1.9–1.12) will catch
+  `ExpenseError` and return it as an MCP error result.
+- The repository and time zone are passed in (`ExpenseService(repository, timezone_name, clock)`),
+  so switching to PostgreSQL means passing a different repository. A shared instance,
+  `expense_service`, is created at the bottom of the file for the tools to use.
+
+**Verified** (clock fixed at `29-11-2026 20:30 UTC` = `30-11-2026 02:00 IST`, the tricky window):
+
+| Check | Result |
+|---|---|
+| UTC date vs service "today" | UTC says 29-11, service says **30-11** |
+| add expense dated 30-11 (today in India) | accepted |
+| add expense dated 01-12 | rejected: future date |
+| update date to 05-12 | rejected: future date |
+| update amount only | accepted (no date check needed) |
+| update / delete unknown ID | rejected: expense not found |
+| delete, then delete again | first works, second: not found |
+| same "30-11" request with time zone set to UTC | rejected. This is the bug a UTC-based check would cause |
+| time zone `Mars/Base` | startup error: unknown time zone |
+| real shared service | `Asia/Kolkata`, today = 30-11-2026 |
+
+**Key idea:** the schema (1.6) asks "is this a valid date?"; the service asks "is this date
+allowed *right now, for this user*?". The second needs context (clock, time zone, later the
+user's account), which is why it lives here and not in the schema.
+
+**Files:** `src/expense_tracker/services/expense_service.py`, `pyproject.toml` (`tzdata`).
+
+**Used by:** tools (1.9–1.12).
+
+**To change:**
+- New business rule (e.g. max amount per day): add a check method and call it in `add_expense`
+  / `update_expense`; raise a new `ExpenseError` subclass.
+- Different time zone: set `EXPENSE_TIMEZONE`; per-user zones later would come from the user's
+  profile instead.
+- PostgreSQL: pass the new repository to `ExpenseService(...)`. No other change here.
+
+---
+
+## Step 1.9 — `add_expense` tool ⏳ next
+
+**Goal:** the first MCP tool in `tools/add_expense.py`: take the arguments (typed with the
+schema's field types so clients see the rules), call `expense_service.add_expense`, return the
+created expense, and turn `ExpenseError` into an MCP error result.
 
 ---
 
@@ -321,7 +385,7 @@ turn "not found" into a clear error for the tools.
 
 | Step | What |
 |---|---|
-| 1.9–1.12 | The four MCP tools |
+| 1.10–1.12 | `get_expenses`, `update_expense`, `delete_expense` tools |
 | 1.13–1.14 | Server setup + stdio entry point |
 | 1.15–1.16 | Run the server |
 | 1.17–1.22 | Test with MCP Inspector |
