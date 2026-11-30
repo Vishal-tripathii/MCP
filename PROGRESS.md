@@ -20,7 +20,7 @@ no Step 1.4.
 
 | Phase | Goal | Status |
 |---|---|---|
-| 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | In progress — next: **Step 1.6** |
+| 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | In progress — next: **Step 1.8** |
 | 2 | MCP client that discovers and calls the tools | Not started |
 
 ## Key decisions
@@ -34,6 +34,10 @@ no Step 1.4.
 | Transport | stdio | Simplest for a local server launched by an MCP client/Inspector |
 | Storage | In-memory | Learning focus is MCP, not databases. Replaced by PostgreSQL later |
 | Project location | Repo root (`MCP/`), package in `src/expense_tracker/` | User preference: no extra `expense-tracker/` folder |
+| Date format | `DD-MM-YYYY` for input and JSON output; a real `date` inside Python | User preference. Stored as `date` so invalid days are rejected and dates sort/compare correctly |
+| `expense_date` meaning | A calendar day: no time, no time zone. PostgreSQL column: `DATE` | Storing it as a timestamp shifts the day: `29-11 00:00 IST` = `28-11 18:30 UTC` |
+| `created_at` meaning | An exact moment, always UTC and time-zone aware (`datetime.now(timezone.utc)`). PostgreSQL column: `TIMESTAMPTZ` | UTC is unambiguous and independent of server location. Convert to IST only for display. Never use bare `datetime.now()` or PostgreSQL `TIMESTAMP` (no zone) |
+| "Today" for date rules | Computed in the user's time zone (`Asia/Kolkata`, configurable), not UTC or the server clock | Between 00:00 and 05:30 IST, UTC is still yesterday, so a UTC check would wrongly reject today's expenses as "future". Needs the `tzdata` package on Windows (Step 1.8) |
 
 ---
 
@@ -152,9 +156,16 @@ src/expense_tracker/
   | `category` | `Category` | only the 5 values above |
   | `description` | `str` | |
   | `payment_method` | `PaymentMethod` | only the 3 values above |
-  | `expense_date` | `date` | must be a real date, e.g. `"2026-11-29"` |
+  | `expense_date` | `DayMonthYearDate` | real date, written as `DD-MM-YYYY`, e.g. `"29-11-2026"` |
   | `created_at` | `datetime` | set by the repository |
 
+- `DayMonthYearDate` is a reusable date type (defined once here, also used by the schemas in 1.6):
+  - **Input:** accepts only `DD-MM-YYYY` text and turns it into a Python `date`. `2026-11-29`
+    (ISO), `11-29-2026` (US) and `31-02-2026` (no such day) are rejected.
+  - **Output:** written back as `DD-MM-YYYY` only when producing JSON. Inside Python it stays a
+    `date` (`when_used="json"`), so the repository stores a real date, not text.
+  - **JSON Schema:** tells clients it's a string matching `^\d{2}-\d{2}-\d{4}$`, example `29-11-2026`.
+  - The format lives in one constant, `DATE_FORMAT = "%d-%m-%Y"`.
 - Enums are `StrEnum`, so they behave like plain strings and appear as `"FOOD"` in JSON.
 - The model is **frozen** (read-only). Updates make a new copy, so `id` and `created_at` can't
   be overwritten by accident.
@@ -162,12 +173,12 @@ src/expense_tracker/
   arguments and JSON output use the same names.
 
 **Verified:** a valid expense serialises to JSON; `category="PIZZA"` and
-`expense_date="2026-13-45"` are rejected; changing a field on an existing expense raises an error.
+`expense_date="45-13-2026"` are rejected; changing a field on an existing expense raises an error.
 
 **Example stored expense (JSON):**
 ```json
 {"id": "exp-001", "amount": 850.0, "category": "FOOD", "description": "Dinner",
- "payment_method": "UPI", "expense_date": "2026-11-29", "created_at": "2026-11-30T17:36:15Z"}
+ "payment_method": "UPI", "expense_date": "29-11-2026", "created_at": "2026-11-30T17:36:15Z"}
 ```
 
 **Key idea:** this model checks *types* (is it a date? a known category?). Rules about tool
@@ -185,11 +196,124 @@ input — amount must be positive, description not empty — live in the input s
 
 ---
 
-## Step 1.6 — Input schemas ⏳ next
+## Step 1.6 — Input schemas ✅
 
-**Goal:** Pydantic schemas for `add_expense` and `update_expense` arguments in
-`schemas/expense_schema.py`: positive amount, non-empty description, real ISO date, and an
-update schema where every field is optional.
+**Goal:** reject bad tool arguments at runtime, before any business logic runs. Arguments come
+from an MCP client, often written by an LLM, so they can't be trusted.
+
+**What we did:** in `schemas/expense_schema.py`, two kinds of definitions:
+
+1. **Field types:** reusable rules for one argument. The tools (1.9–1.12) will use these as
+   parameter types, so the rules also appear in the JSON Schema clients see in `tools/list`.
+
+   | Type | Rule |
+   |---|---|
+   | `Amount` | number, greater than 0 |
+   | `Description` | text, surrounding spaces trimmed, 1–200 characters (so `"   "` is rejected) |
+   | `ExpenseDate` | real date in `DD-MM-YYYY` (e.g. `29-11-2026`); other formats rejected |
+   | `ExpenseId` | valid UUID |
+
+2. **Input models:** a whole set of arguments, handed from tools to the service.
+   - `AddExpenseInput`: all five fields required.
+   - `UpdateExpenseInput`: every field optional, including `category`, `payment_method` and
+     `expense_date`, which the original plan couldn't update. At least one field must be given.
+     `.changes()` returns only the fields provided.
+   - Both use `extra="forbid"`, so unknown fields (e.g. `id`, `created_at`) are rejected, not
+     silently ignored. That makes it impossible to overwrite `id` or `created_at` through an update.
+
+**Verified:**
+
+| Input | Result |
+|---|---|
+| valid add (description `"  Dinner "`) | accepted, description trimmed to `"Dinner"` |
+| amount `-100` / `0` | rejected: must be greater than 0 |
+| category `"PIZZA"` | rejected: lists the 5 allowed values |
+| description `"   "` | rejected: at least 1 character |
+| missing description | rejected: field required |
+| expense_date `"29-11-2026"` | accepted, stored as `date(2026, 11, 29)`, output as `"29-11-2026"` |
+| expense_date `"2026-11-29"` / `"11-29-2026"` / `"31-02-2026"` / `"banana"` | rejected: must be a real date in DD-MM-YYYY |
+| extra field `id` | rejected: extra inputs not permitted |
+| update amount + description | accepted |
+| update category only | accepted |
+| update with no fields | rejected: provide at least one field |
+| update `created_at` | rejected: extra inputs not permitted |
+
+**Key idea:** schemas check that input is *well-formed* (right types, sensible ranges). Rules
+that depend on the situation, such as "no future dates" or "does this ID exist?", belong in
+the service (1.8).
+
+**Files:** `src/expense_tracker/schemas/expense_schema.py`.
+
+**Used by:** service (1.8), tools (1.9–1.12).
+
+**To change:**
+- Tighten or loosen a rule (e.g. max amount, longer descriptions): edit the field type. Every
+  model and tool using it picks up the change.
+- New updatable field: add it to `Expense` (1.5) and to both input models here.
+
+---
+
+## Step 1.7 — In-memory repository ✅
+
+**Goal:** a storage layer that only stores and retrieves, with no business rules and no MCP
+knowledge, so it can later be swapped for PostgreSQL without touching anything else.
+
+**What we did:** `ExpenseRepository` in `repositories/expense_repository.py`, plus one shared
+instance, `expense_repository`, for the whole server process.
+
+| Method | Does | Returns |
+|---|---|---|
+| `create(data: AddExpenseInput)` | generates `id` (UUID4) and `created_at` (`datetime.now(timezone.utc)`), stores the expense | the new `Expense` |
+| `find_all()` | lists every expense, in the order added | a **new** list (callers can't change storage through it) |
+| `find_by_id(id)` | looks one up | `Expense` or `None` |
+| `update(id, changes)` | merges changes into a new `Expense` and **re-validates** it | updated `Expense`, or `None` if the ID doesn't exist |
+| `delete(id)` | removes it | `True` if deleted, `False` if not found |
+
+- Storage is a `dict` of id → `Expense`: fast lookup by ID, keeps insertion order.
+- `id` and `created_at` are **protected**: `update()` drops them even if a caller passes them.
+  This is a second safety net behind the schema's `extra="forbid"` (1.6).
+- `update()` rebuilds the expense with `Expense.model_validate(...)`, so bad data can't reach
+  storage even if a caller skips the input schema.
+- IDs can be passed as a `UUID` or a string; they're stored as strings.
+- Returns `None` / `False` for "not found" instead of raising. Deciding what "not found" means
+  for the user is the service's and tools' job.
+
+**Verified:**
+
+| Check | Result |
+|---|---|
+| list when empty | `[]` |
+| create | UUID generated; `created_at` is UTC; date output as `29-11-2026` |
+| list / find by ID | 1 expense / found |
+| find unknown ID | `None` |
+| update amount, description, date | changed; `id` and `created_at` unchanged |
+| update passing `id` and `created_at` | both ignored |
+| update with `amount="lots"` directly | rejected by re-validation |
+| caller clears the list it got back | storage still has 1 expense |
+| update unknown ID | `None` |
+| delete, then list | `True`, then `[]` |
+| delete same ID again | `False` |
+
+**Key idea:** this is the only file that knows *how* expenses are stored. For PostgreSQL we
+rewrite these five methods with SQL (`expense_date DATE`, `created_at TIMESTAMPTZ`); the
+service, tools and schemas don't change.
+
+**Files:** `src/expense_tracker/repositories/expense_repository.py`.
+
+**Used by:** service (1.8).
+
+**To change:**
+- Move to PostgreSQL: keep the method names and return types, replace the dict with SQL.
+- New protected field (e.g. `user_id` when multi-user arrives): add it to `_PROTECTED_FIELDS`
+  and set it in `create()`.
+
+---
+
+## Step 1.8 — Expense service ⏳ next
+
+**Goal:** business logic in `services/expense_service.py`, between tools and repository:
+reject future expense dates using "today" in `Asia/Kolkata` (configurable, needs `tzdata`), and
+turn "not found" into a clear error for the tools.
 
 ---
 
@@ -197,8 +321,6 @@ update schema where every field is optional.
 
 | Step | What |
 |---|---|
-| 1.7 | In-memory repository |
-| 1.8 | Expense service (business rules) |
 | 1.9–1.12 | The four MCP tools |
 | 1.13–1.14 | Server setup + stdio entry point |
 | 1.15–1.16 | Run the server |

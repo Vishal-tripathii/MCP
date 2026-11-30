@@ -7,8 +7,35 @@ schemas/expense_schema.py.
 
 from datetime import date, datetime
 from enum import StrEnum
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, BeforeValidator, ConfigDict, PlainSerializer, WithJsonSchema
+
+DATE_FORMAT = "%d-%m-%Y"  # DD-MM-YYYY, e.g. 29-11-2026
+
+
+def _parse_ddmmyyyy(value: Any) -> date:
+    """Accept a date object, or a string in DD-MM-YYYY. Reject anything else."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.strptime(value.strip(), DATE_FORMAT).date()
+        except ValueError:
+            pass
+    raise ValueError("Date must be a real date in DD-MM-YYYY format, e.g. 29-11-2026")
+
+
+# A real `date` inside Python, but read and written as "DD-MM-YYYY" text.
+DayMonthYearDate = Annotated[
+    date,
+    BeforeValidator(_parse_ddmmyyyy),  # input:  "29-11-2026" -> date(2026, 11, 29)
+    # output: back to text, only when producing JSON (inside Python it stays a date)
+    PlainSerializer(lambda d: d.strftime(DATE_FORMAT), return_type=str, when_used="json"),
+    WithJsonSchema({"type": "string", "pattern": r"^\d{2}-\d{2}-\d{4}$", "examples": ["29-11-2026"]}),
+]
 
 
 class Category(StrEnum):
@@ -35,5 +62,5 @@ class Expense(BaseModel):
     category: Category
     description: str
     payment_method: PaymentMethod
-    expense_date: date
+    expense_date: DayMonthYearDate
     created_at: datetime
