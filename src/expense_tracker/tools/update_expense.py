@@ -57,7 +57,7 @@ def register_update_expense_tool(server: MCPServer) -> None:
         # When a value IS given, the same rules as add_expense apply.
         amount: Amount | None = None,  # number > 0
         category: Annotated[Category | None, Field(description="New category")] = None,
-        description: Description | None = None,  # 1-200 characters, spaces trimmed
+        description: Description | None = None,  # up to 200 characters; "" clears it
         payment_method: Annotated[PaymentMethod | None, Field(description="New payment method")] = None,
         expense_date: ExpenseDate | None = None,  # real date in DD-MM-YYYY
     ) -> Expense:  # return type -> the tool's output schema

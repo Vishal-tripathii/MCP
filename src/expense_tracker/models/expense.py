@@ -60,7 +60,7 @@ class Expense(BaseModel):
     id: str
     amount: float
     category: Category
-    description: str
+    description: str = ""  # optional; "" means no description was given
     payment_method: PaymentMethod
     expense_date: DayMonthYearDate
     created_at: datetime

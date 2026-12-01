@@ -44,6 +44,7 @@ def register_add_expense_tool(server: MCPServer) -> None:
         # states the rules a caller must follow.
         description=(
             "Record a new expense. Dates use DD-MM-YYYY and can't be in the future. "
+            "The description is optional. "
             "Returns the created expense, including its generated id."
         ),
         # Hints only: they describe the tool's behaviour to clients but are not
@@ -62,9 +63,12 @@ def register_add_expense_tool(server: MCPServer) -> None:
         # function runs, so invalid input never reaches the code below.
         amount: Amount,  # number > 0
         category: Annotated[Category, Field(description="Expense category")],  # one of the 5 categories
-        description: Description,  # 1-200 characters, spaces trimmed
         payment_method: Annotated[PaymentMethod, Field(description="How it was paid")],  # UPI / CASH / CARD
         expense_date: ExpenseDate,  # real date in DD-MM-YYYY
+        # The only optional argument. It has a default (""), which is what makes
+        # the SDK leave it out of the schema's "required" list. Python wants
+        # parameters with defaults last, hence its place at the end.
+        description: Description = "",  # up to 200 characters, spaces trimmed
     ) -> Expense:  # return type -> the tool's output schema
         """Runs when a client calls tools/call with name "add_expense"."""
 

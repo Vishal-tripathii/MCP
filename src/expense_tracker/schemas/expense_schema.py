@@ -25,10 +25,12 @@ Amount = Annotated[
     Field(gt=0, description="Amount spent; must be greater than 0"),
 ]
 
+# Optional: an expense can be saved without saying what it was for. There is
+# no min_length, so "" (empty) is allowed and means "no description".
 Description = Annotated[
     str,
-    StringConstraints(strip_whitespace=True, min_length=1, max_length=200),
-    Field(description="What the expense was for, e.g. 'Dinner'"),
+    StringConstraints(strip_whitespace=True, max_length=200),
+    Field(description="Optional. What the expense was for, e.g. 'Dinner'. Leave out if unknown."),
 ]
 
 ExpenseDate = Annotated[
@@ -45,13 +47,13 @@ ExpenseId = Annotated[
 
 
 class AddExpenseInput(BaseModel):
-    """All fields required to create an expense."""
+    """The fields needed to create an expense. Only `description` may be left out."""
 
     model_config = ConfigDict(extra="forbid")
 
     amount: Amount
     category: Category
-    description: Description
+    description: Description = ""  # optional; empty when not given
     payment_method: PaymentMethod
     expense_date: ExpenseDate
 
