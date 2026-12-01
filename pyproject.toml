@@ -8,6 +8,11 @@ dependencies = [
     "tzdata",  # time-zone database; Windows has none built in (needed for Asia/Kolkata)
 ]
 
+# Installs a command named `expense-mcp-server` that calls main() in __main__.py.
+# Same as `python -m expense_tracker`, handy as the "command" in an MCP client config.
+[project.scripts]
+expense-mcp-server = "expense_tracker.__main__:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
