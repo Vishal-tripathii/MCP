@@ -1,6 +1,6 @@
 # Handoff — Expense Tracker MCP Server
 
-**Checkpoint:** 01-12-2026 · Phase 1 closed (Steps 1.1–1.22 + Part 10; Parts 11–12 skipped by the user) · Phase 2 done (Steps 2.1–2.5) · **Next: PostgreSQL in Docker**
+**Checkpoint:** 01-12-2026 · Phase 1 closed (Steps 1.1–1.22 + Part 10; Parts 11–12 skipped by the user) · Phase 2 done (Steps 2.1–2.5) · Phase 3 Steps 3.1–3.5 done plus two fixes · **Next: finish Step 3.6 (the user's final check of the chat with PostgreSQL)**
 **Repo:** `github.com/Vishal-tripathii/MCP`, branch `main`. See `git log` for the latest commits.
 
 This file lets any new session (Claude Code, Claude.ai, any AI) pick up exactly here.
@@ -16,7 +16,7 @@ Learning the **Model Context Protocol (MCP)** by building a project in phases:
 |---|---|---|
 | **1** | Standalone **Expense MCP server**: 4 tools (`add_expense`, `get_expenses`, `update_expense`, `delete_expense`), stdio transport, Pydantic validation, in-memory storage, tested with **MCP Inspector**. No LLM. | **Done.** Parts 11–12 (checklist, concept questions) skipped at the user's request |
 | **2** | Our own **MCP client + LLM**: connect to the server, discover the tools, let a local LLM (Hugging Face `mlx-lm`) choose and call them from plain sentences | **Done** (chat: `python -m expense_client`) |
-| **3 (next)** | PostgreSQL (Docker) instead of in-memory storage | Not started |
+| **3** | PostgreSQL (the Homebrew install on this Mac) instead of in-memory storage | **Built and working; Step 3.6 (the user's final check) is open** |
 | Later | A2A, multi-user auth, maybe HTTP transport (FastAPI only then) | Not started |
 
 The user's original plan was written for **TypeScript**. We switched to **Python** and follow the
@@ -224,18 +224,71 @@ only as history. To try a single sentence now, use the chat with `--trace`.
 **Phase 2 is complete.** Run: model `.venv/bin/python -m expense_client.local_model` (own
 terminal), chat `.venv/bin/python -m expense_client`.
 
-### After Phase 2 — PostgreSQL in Docker ⏳ NEXT (wait for the user's "go")
-- Goal: expenses survive closing the chat. Replace the in-memory `ExpenseRepository` with a
-  PostgreSQL one; tools, service, client stay as they are. Columns per §4: `expense_date DATE`,
-  `created_at TIMESTAMPTZ`. Parameterised queries only; connection settings from environment
-  variables, never in code.
-- Plan it as small steps (start the database container; create the table; write the new
-  repository; switch the server to it; test through the chat) and agree them with the user first.
-- Docker Desktop is installed but was not running. With 8 GB RAM, Docker plus the local model
-  may be tight: measure, and if needed stop the model while working on the database steps.
-- On this Mac, Claude's shell commands that mention the dot-env secrets file are blocked by a
-  managed hook; database credentials for local development will need a different home or the
-  user's own hands.
+### Phase 3 — PostgreSQL storage ⏳ NEXT: Step 3.6
+Decided 01-12-2026 with the user: use the **Homebrew PostgreSQL 17 already on this Mac, not
+Docker** (Docker Desktop + the local model is too tight on 8 GB).
+- **Careful: this PostgreSQL holds eleven unrelated work databases** (`ckyc_*`,
+  `kyc_gateway_*`, `insights_*`, ...) and superusers `postgres` and `nishiththakker`. Never
+  touch them. Work only in database `expenses`, as role `expense_app`.
+- Start/stop: `brew services run postgresql@17` (this session only; not auto-start) /
+  `brew services stop postgresql@17`. Check: `pg_isready`.
+- Connect: `psql -U expense_app -d expenses` or `postgresql://expense_app@localhost:5432/expenses`.
+  Admin: `psql -U postgres -d postgres`. A bare `psql` fails (no role named after the macOS user).
+- No password locally: `pg_hba.conf` is `trust` for local connections and the server listens on
+  localhost only. Code must still take the address from an environment variable, never hard-code it.
+- **3.1 ✅** Server started; role `expense_app` (not superuser) and database `expenses` (UTF8,
+  owner `expense_app`, CONNECT revoked from PUBLIC) created; verified.
+- **3.2 ✅** `db/schema.sql` (apply: `psql -U expense_app -d expenses -f db/schema.sql`; safe
+  to re-run): table `expenses` with `id UUID PRIMARY KEY`, `amount NUMERIC(12,2) > 0`,
+  `category`/`payment_method TEXT` + CHECK lists, `description TEXT NOT NULL DEFAULT ''` (≤200),
+  `expense_date DATE`, `created_at TIMESTAMPTZ`, index on `created_at`. Constraints verified
+  by inserting bad rows; table left empty. **Open point for 3.4:** PostgreSQL rounds amounts
+  to 2 decimals silently (10.999 → 11.00) while Python accepts any positive float.
+- **3.3 ✅** `psycopg[binary]` added; `src/expense_tracker/database.py`: `get_database_url()`
+  (reads `EXPENSE_DATABASE_URL`; refuses a non-local host without `sslmode`), `connect()`
+  (5 s timeout; `DatabaseConfigError` / `DatabaseUnavailableError` with safe messages, never
+  the password), check command `python -m expense_tracker.database`. Local value:
+  `postgresql://expense_app@localhost:5432/expenses`. Verified incl. rollback and `%s` parameters.
+- **3.4 ✅** `repositories/postgres_expense_repository.py`: `PostgresExpenseRepository` (same five
+  methods; `%s` parameters only; `update` limited to the `_UPDATABLE_COLUMNS` allow-list;
+  one connection + transaction per method). One test battery run against both repositories:
+  13/13 results identical. `Amount` now rounds to 2 decimals in the schema (settles the 3.2
+  rounding point). **Not wired in yet:** the server still uses the in-memory repository.
+- **3.5 ✅** Storage is chosen by one setting: `EXPENSE_DATABASE_URL` set → PostgreSQL, not set
+  → memory (no separate `EXPENSE_STORAGE`). New `repositories/base.py` (`ExpenseStore`
+  Protocol, `StorageError`, `create_expense_store()` with a startup check). Errors translate
+  upward: psycopg → `StorageError` (repository) → `StorageUnavailableError` (service) →
+  `ToolError` (tool). `get_expenses` gained the `except ExpenseError` it lacked. The client
+  passes `EXPENSE_DATABASE_URL` to the server (`SERVER_ENV_VARS`). Verified across three
+  separate server processes (add / restart / still there). The in-memory repository no longer
+  has a module-level instance.
+  - A command hook on this Mac (`command_validator.sh`) blocks shell commands containing
+    destructive SQL such as dropping a database. Don't try to get round it; ask the user to run
+    such a command if one is ever really needed.
+- **Fixes after 3.5 (01-12-2026):** (1) descriptions were saved empty because the field text
+  began "Optional… leave out"; reworded, and `grounding.py` blanks a description that is only a
+  payment word. (2) The user kept losing expenses by starting the chat without the `export`.
+  Now `database.load_env_file()` reads `EXPENSE_DATABASE_URL`/`EXPENSE_TIMEZONE` from the
+  project's `.env` file at server startup (allow-listed keys only; real env vars win;
+  `EXPENSE_ENV_FILE` = another file, or empty for none). The chat prints `Storage:
+  PostgreSQL…` or `Storage: MEMORY ONLY…`, taken from the server's instructions.
+  **The user must add the line to `.env` themselves** (Claude may not touch or read that file
+  here). **When Claude tests, always set `EXPENSE_ENV_FILE`** to a scratch file or to empty, so
+  the user's real file is never opened. The user rejected a separate settings file
+  (`local_settings.toml`); don't propose it again.
+- **3.6 ⏳ IN PROGRESS** Done: the user added three expenses with the address exported (in the
+  table, with descriptions); Claude verified "no export, address from a settings file" with a
+  test file. **Open, user's hands:** add the `EXPENSE_DATABASE_URL=…` line to the real settings
+  file, start the chat from a fresh terminal with no export, confirm it says
+  `Storage: PostgreSQL. Your expenses are saved.` and lists the expenses. Then mark 3.6 and
+  Phase 3 done in PROGRESS.md.
+- **After Phase 3 (suggest, then wait for "go"):** "better queries": totals and filters done in
+  SQL (by month, by category) as new tools, so the small LLM stops doing arithmetic. Later
+  options: HTTP transport, multi-user auth, A2A.
+- **State of this Mac to remember:** PostgreSQL was started with `brew services run`, so it
+  does not come back after a reboot. The local model server must be started by the user
+  (`.venv/bin/python -m expense_client.local_model`). The table currently holds the user's
+  three test expenses.
 
 ### Part 11 — Acceptance checklist (skipped by the user; optional later)
 Project initialized · SDK installed · server starts · stdio configured · 4 tools registered ·

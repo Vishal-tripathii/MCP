@@ -17,7 +17,9 @@ from mcp.client.stdio import StdioServerParameters
 # gets only a few basics (HOME, PATH, ...). Anything else must be listed here.
 # This is a safety feature: secrets in our environment (such as an LLM API
 # token) are never passed to the server, which has no use for them.
-SERVER_ENV_VARS = ("EXPENSE_TIMEZONE",)
+# EXPENSE_DATABASE_URL is the one setting here that can hold a password. The
+# server is the program that needs it, so it is passed on; the LLM never sees it.
+SERVER_ENV_VARS = ("EXPENSE_TIMEZONE", "EXPENSE_DATABASE_URL", "EXPENSE_ENV_FILE")
 
 
 def expense_server_parameters() -> StdioServerParameters:

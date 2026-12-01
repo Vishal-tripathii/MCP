@@ -73,7 +73,16 @@ async def chat_session(settings: LLMSettings, show_trace: bool) -> None:
         )
 
         print("Expense chat. Tell me what you spent, or ask about your expenses.")
-        print("Type 'exit' to leave. Expenses are kept only until you leave.\n")
+        print("Type 'exit' to leave.")
+        # Say plainly where the expenses go. The server decides that (from its
+        # settings) and tells every client in its instructions, so we ask the
+        # server instead of guessing from our own environment.
+        if "memory only" in (server.instructions or ""):
+            print("Storage: MEMORY ONLY. Expenses will be lost when you leave this chat.")
+            print("To save them, add this line to the .env file in the project folder, then restart:")
+            print("  EXPENSE_DATABASE_URL=postgresql://expense_app@localhost:5432/expenses\n")
+        else:
+            print("Storage: PostgreSQL. Your expenses are saved.\n")
 
         while True:
             line = await read_line("You: ")

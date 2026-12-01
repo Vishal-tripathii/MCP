@@ -14,15 +14,29 @@ Two kinds of definitions:
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from expense_tracker.models.expense import Category, DayMonthYearDate, PaymentMethod
 
 # ---- Field types --------------------------------------------------------------
 
+def _round_to_paise(value: float) -> float:
+    """Keep two decimals, the smallest unit of money (10.999 -> 11.0).
+
+    The database stores amounts with exactly two decimals. Rounding here, at
+    the entrance, means every layer and both kinds of storage agree on the value.
+    """
+    rounded = round(value, 2)
+    if rounded <= 0:
+        # e.g. 0.001: positive when typed, nothing once rounded.
+        raise ValueError("Amount must be at least 0.01")
+    return rounded
+
+
 Amount = Annotated[
     float,
     Field(gt=0, description="Amount spent; must be greater than 0"),
+    AfterValidator(_round_to_paise),  # runs after the "greater than 0" check
 ]
 
 # Optional: an expense can be saved without saying what it was for. There is
@@ -30,7 +44,15 @@ Amount = Annotated[
 Description = Annotated[
     str,
     StringConstraints(strip_whitespace=True, max_length=200),
-    Field(description="Optional. What the expense was for, e.g. 'Dinner'. Leave out if unknown."),
+    # The wording matters: an LLM reads it. Starting with "Optional" made a
+    # small model skip the field every time, even for "450 on lunch".
+    Field(
+        description=(
+            "What the expense was for, in a few words taken from the user's sentence, "
+            "e.g. 'Lunch', 'Electricity bill', 'Uber to the airport'. Always fill this in "
+            "when the user says what it was for. Use an empty string only if they gave no hint."
+        )
+    ),
 ]
 
 ExpenseDate = Annotated[

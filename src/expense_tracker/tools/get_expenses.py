@@ -6,11 +6,12 @@ logic here.
 """
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError  # an "expected" tool failure
 from mcp.types import ToolAnnotations  # behaviour hints shown to clients
 from pydantic import BaseModel
 
 from expense_tracker.models.expense import Expense
-from expense_tracker.services.expense_service import expense_service
+from expense_tracker.services.expense_service import ExpenseError, expense_service
 
 
 class ExpenseList(BaseModel):
@@ -56,11 +57,14 @@ def register_get_expenses_tool(server: MCPServer) -> None:
     def get_expenses() -> ExpenseList:  # return type -> the tool's output schema
         """Runs when a client calls tools/call with name "get_expenses"."""
 
-        # The service returns a copy of the stored list, in the order the
-        # expenses were added. Nothing here can fail in a way the user should
-        # see, so there is no ToolError handling: an unexpected crash would
-        # still be caught by the SDK and reported as a generic tool error.
-        expenses = expense_service.get_expenses()
+        try:
+            # The service returns the stored expenses, oldest first.
+            expenses = expense_service.get_expenses()
+        except ExpenseError as error:
+            # With a database behind it, even reading can fail (the database
+            # may be down). Re-raising as ToolError gives the client our
+            # readable message instead of a bare "Error executing tool".
+            raise ToolError(str(error)) from error
 
         # The SDK converts this into the MCP result: one JSON text block in
         # `content` plus the same data in `structuredContent`.

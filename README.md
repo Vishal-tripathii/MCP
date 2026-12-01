@@ -5,7 +5,7 @@ It has two parts that talk only through MCP:
 
 | Part | Folder | What it is |
 |---|---|---|
-| Server | `src/expense_tracker/` | An MCP server with four tools: `add_expense`, `get_expenses`, `update_expense`, `delete_expense`. Runs over stdio. Expenses are kept in memory. |
+| Server | `src/expense_tracker/` | An MCP server with four tools: `add_expense`, `get_expenses`, `update_expense`, `delete_expense`. Runs over stdio. Stores expenses in memory or in PostgreSQL. |
 | Client | `src/expense_client/` | A terminal chat. A local LLM reads your sentence, picks a tool, and the client runs it on the server. |
 
 ```text
@@ -53,7 +53,8 @@ You: exit
 ```
 
 The chat starts and stops the expense server by itself. If you leave out the amount or how you
-paid, it asks. Updates and deletes ask for a `y` first. Expenses are forgotten when you leave.
+paid, it asks. Updates and deletes ask for a `y` first. Expenses are forgotten when you leave,
+unless PostgreSQL is configured (below).
 
 ## Run only the server
 
@@ -72,9 +73,33 @@ npx @modelcontextprotocol/inspector .venv/bin/python -m expense_tracker
 | Variable | Default | Meaning |
 |---|---|---|
 | `EXPENSE_TIMEZONE` | `Asia/Kolkata` | Time zone used to decide what "today" is |
+| `EXPENSE_DATABASE_URL` | not set | PostgreSQL address, usually kept in the `.env` file. Set: expenses are kept in the database. Not set: kept in memory and lost when the server stops |
+| `EXPENSE_ENV_FILE` | the project's `.env` | A different settings file to read, or empty to read none |
 | `EXPENSE_LLM_PROVIDER` | `local` | `local` (mlx-lm on this machine) or `huggingface` (hosted; needs `HF_TOKEN` and account credit) |
 | `EXPENSE_LLM_MODEL` | `mlx-community/Qwen3-4B-Instruct-2507-4bit` | Model to use |
 | `EXPENSE_LLM_BASE_URL` | `http://localhost:8080/v1` | Address of the local model server |
+
+## Keeping expenses in PostgreSQL
+
+By default expenses live in memory. To keep them, create a database and table once:
+
+```bash
+psql -U postgres -d postgres -c "CREATE ROLE expense_app LOGIN"
+psql -U postgres -d postgres -c "CREATE DATABASE expenses OWNER expense_app"
+psql -U expense_app -d expenses -f db/schema.sql
+```
+
+Then save the database address once, in a file named `.env` in the project folder (it is
+git-ignored). The server reads it every time it starts, from any terminal:
+
+```bash
+echo 'EXPENSE_DATABASE_URL=postgresql://expense_app@localhost:5432/expenses' >> .env
+.venv/bin/python -m expense_tracker.database     # optional: checks the connection
+```
+
+The chat's first lines say `Storage: PostgreSQL. Your expenses are saved.` or `Storage: MEMORY
+ONLY`. An environment variable of the same name, if set, takes priority over the file.
+A database on another machine needs a password in the URL and `?sslmode=verify-full`.
 
 ## More
 

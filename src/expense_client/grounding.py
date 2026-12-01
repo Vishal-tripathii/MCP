@@ -28,6 +28,9 @@ PAYMENT_WORDS = {
     "CARD": ("card", "credit", "debit"),
 }
 
+# Every payment word, plus the method names themselves, in lower case.
+_ALL_PAYMENT_WORDS = {w for words in PAYMENT_WORDS.values() for w in words} | {m.lower() for m in PAYMENT_WORDS}
+
 # How many of the user's latest messages are searched.
 MAX_REMEMBERED_MESSAGES = 6
 
@@ -109,6 +112,13 @@ class ExpenseGrounding:
             return None
 
         said = " ".join(self._recent_user_text)
+
+        # With nothing to describe ("spent 75 gpay"), the model tends to put
+        # the payment word in the description ("Gpay"). That is not a
+        # description; an empty one is the honest value.
+        described = arguments.get("description")
+        if isinstance(described, str) and described.strip().lower() in _ALL_PAYMENT_WORDS:
+            arguments["description"] = ""
         description = self._description(arguments)
 
         # --- the amount must be a number the user typed ----------------------

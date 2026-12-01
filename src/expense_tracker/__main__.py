@@ -37,15 +37,29 @@ def main() -> int:
     # module loads the service, which reads EXPENSE_TIMEZONE right away; a bad
     # value raises ValueError *during the import*. Importing here lets us catch
     # that and explain it, instead of dying with a traceback at the top of the file.
+    # The same happens with the storage: when a database is configured, loading
+    # the service connects to it at once, and fails here if it can't.
+    from expense_tracker.database import (
+        DatabaseConfigError,
+        DatabaseUnavailableError,
+        load_env_file,
+    )
+
+    # First of all, pick up settings saved in the project's .env file (such as
+    # the database address), so they apply whichever terminal started us. This
+    # must run before the imports below, because those read the settings.
+    load_env_file()
+
     try:
         from expense_tracker.server.mcp_server import (
             SERVER_NAME,
             SERVER_VERSION,
             create_expense_mcp_server,
         )
+        from expense_tracker.services.expense_service import expense_service
 
         server = create_expense_mcp_server()
-    except ValueError as error:
+    except (ValueError, DatabaseConfigError, DatabaseUnavailableError) as error:
         # A configuration mistake the user can fix: say what is wrong and stop.
         # Any other exception is a bug, so we let Python print its traceback
         # (to stderr) and exit non-zero on its own.
@@ -54,6 +68,7 @@ def main() -> int:
 
     # --- 2. Run it -----------------------------------------------------------
     log(f"{SERVER_NAME} {SERVER_VERSION} running on stdio. Waiting for a client (Ctrl+C to stop).")
+    log(f"Storage: {expense_service.describe_storage()}")
     try:
         # Blocks here for the whole life of the server: it reads requests from
         # stdin, runs the matching tool and writes replies to stdout. "stdio" is

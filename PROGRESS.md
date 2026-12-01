@@ -21,7 +21,8 @@ no Step 1.4.
 | Phase | Goal | Status |
 |---|---|---|
 | 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | Done (Parts 11–12 skipped) |
-| 2 | Our own MCP client + a local LLM (Hugging Face `mlx-lm`) that calls the tools | Done (Steps 2.1–2.5) — next: **PostgreSQL** |
+| 2 | Our own MCP client + a local LLM (Hugging Face `mlx-lm`) that calls the tools | Done (Steps 2.1–2.5) |
+| 3 | PostgreSQL storage, so expenses survive a restart | In progress — next: **Step 3.6** |
 
 ## Key decisions
 
@@ -1349,8 +1350,499 @@ default value; that single fact drives both the validation and the schema client
 
 ---
 
-## Next — PostgreSQL in Docker ⏳
+# Phase 3 — PostgreSQL storage
 
-**Goal:** replace the server's in-memory repository with PostgreSQL so expenses survive closing
-the chat. Only `repositories/expense_repository.py` (plus configuration) should change. Note the
-8 GB memory limit: Docker Desktop and the local model together may be tight.
+**Goal:** expenses survive closing the chat. The server's in-memory repository is replaced by a
+PostgreSQL one; tools, service, client and LLM stay as they are.
+
+**Decisions:**
+
+| Decision | Choice | Why |
+|---|---|---|
+| Where PostgreSQL runs | The Homebrew PostgreSQL 17 already installed on this Mac, not Docker | Docker Desktop needs about 2 GB; with the local model that is too tight on 8 GB. The Python code is the same either way |
+| Database user | A dedicated login `expense_app`: not a superuser, owns only the `expenses` database | Least privilege. This PostgreSQL also holds unrelated work databases, which the app must never be able to change |
+| Password | None for local development | This installation trusts connections from the same machine and listens on localhost only. A password (from an environment variable) becomes necessary the moment the database is on another machine |
+
+**Steps:** 3.1 start PostgreSQL, create the database · 3.2 create the table · 3.3 connect from
+Python · 3.4 PostgreSQL repository · 3.5 switch the server to it · 3.6 test through the chat.
+
+---
+
+## Step 3.1 — Start PostgreSQL and create the database ✅
+
+**Goal:** a running PostgreSQL with an empty database for this project, reachable by a
+low-privilege user.
+
+**What we did** (no project files changed):
+
+- Started the installed server for this session: `brew services run postgresql@17`. `run`
+  starts it now without registering it to start at every login (`start` would do that).
+- Found it already contains **eleven other databases** (work projects: `ckyc_*`, `kyc_gateway_*`
+  and others) and two superusers (`postgres`, `nishiththakker`). None of them was touched.
+- As the superuser `postgres`, created:
+
+  ```sql
+  CREATE ROLE expense_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+  CREATE DATABASE expenses OWNER expense_app ENCODING 'UTF8';
+  REVOKE CONNECT ON DATABASE expenses FROM PUBLIC;
+  ```
+
+**Words:** one PostgreSQL *server* holds many *databases*; each database holds *tables*; a
+*role* is a login. Ours: server on `localhost:5432` → database `expenses` → (tables come in 3.2).
+
+**Verified:**
+
+| Check | Result |
+|---|---|
+| `pg_isready` | `accepting connections` |
+| `psql -U expense_app -d expenses` | connected: user `expense_app`, superuser `off`, server 17.6 |
+| over TCP: `psql "postgresql://expense_app@localhost:5432/expenses"` | connected; encoding UTF8 |
+| `CREATE DATABASE` as `expense_app` | `permission denied to create database` |
+| tables in `expenses` | 0 |
+| other databases | all eleven still listed, unchanged |
+
+**Found:**
+
+- There is no database role named after the macOS user, so a bare `psql` fails with
+  `role "vishaltripathi" does not exist`. Always name the user: `-U expense_app` (or `-U postgres`
+  for admin work).
+- The server's time zone setting is `Asia/Kolkata`. It affects only how timestamps are
+  *displayed*; `TIMESTAMPTZ` values are stored as exact moments regardless.
+
+**Key idea:** give the application its own login that can do only what the application needs.
+If the app (or the LLM driving it) ever misbehaves, the damage stops at its own database.
+
+**Files:** none.
+
+**Used by:** every later Phase 3 step connects as `expense_app` to `expenses`.
+
+**To change / undo:**
+- Stop the server: `brew services stop postgresql@17`. Start again: `brew services run postgresql@17`.
+- Remove everything from this step: `DROP DATABASE expenses; DROP ROLE expense_app;` (as `postgres`).
+
+---
+
+## Step 3.2 — Create the expenses table ✅
+
+**Goal:** one table in the `expenses` database, with a column per field of an expense and rules
+the database enforces by itself.
+
+**What we did:** `db/schema.sql`, applied with
+`psql -U expense_app -d expenses -f db/schema.sql`.
+
+| Column | Type | Rule |
+|---|---|---|
+| `id` | `UUID` | `PRIMARY KEY`: unique, never empty, fast lookup |
+| `amount` | `NUMERIC(12,2)` | `NOT NULL`, `CHECK (amount > 0)` |
+| `category` | `TEXT` | `NOT NULL`, must be one of the five categories |
+| `description` | `TEXT` | `NOT NULL DEFAULT ''`, at most 200 characters |
+| `payment_method` | `TEXT` | `NOT NULL`, must be UPI, CASH or CARD |
+| `expense_date` | `DATE` | `NOT NULL`; a calendar day, no time or zone |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`; an exact moment |
+
+Plus an index on `created_at`, because `get_expenses` lists oldest first.
+
+- **`NUMERIC`, not a float**, for money: exact decimal arithmetic.
+- **`IF NOT EXISTS`** on both statements, so the file can be run again safely.
+- **Named constraints** (`amount_is_positive`, `category_is_known`, ...), so an error message
+  says which rule was broken.
+- **`''` instead of NULL** for a missing description: the column always holds text, so code
+  reading it never has to handle "no value".
+
+**Verified** directly in the database (`psql`), then the test rows were deleted:
+
+| Row | Result |
+|---|---|
+| valid row (850, FOOD, Dinner, UPI, 2026-11-29) | stored: `850.00`, date `2026-11-29` |
+| no description given | stored with `''` |
+| amount `0` / `-5` | `violates check constraint "amount_is_positive"` |
+| category `PIZZA` | `violates check constraint "category_is_known"` |
+| payment method `CHEQUE` | `violates check constraint "payment_method_is_known"` |
+| description of 201 characters | `violates check constraint "description_is_short"` |
+| date `2026-02-31` | `date/time field value out of range` |
+| amount missing | `violates not-null constraint` |
+| same id twice | `duplicate key value violates unique constraint "expenses_pkey"` |
+| id `abc` | `invalid input syntax for type uuid` |
+| `created_at` given as `2026-12-01 00:30 +05:30` | same moment reads as `2026-11-30 19:00` in UTC |
+| running `schema.sql` a second time | no error, nothing changed |
+| rows left afterwards | 0 |
+
+**Found:**
+
+- **The database rounds silently:** amount `10.999` was stored as `11.00`. Python currently
+  accepts any positive number, so the two layers disagree on precision. To settle in Step 3.4:
+  round in the repository, or limit amounts to two decimals in the schema.
+- **The enum lists now exist in two places** (Python enums and the CHECK constraints). Adding a
+  category means changing both, plus a database migration for existing tables.
+- The `created_at` row shows the Phase 1 decision at work: 00:30 on 1 December in India is still
+  30 November in UTC. The stored moment is the same; only the display differs.
+
+**Key idea:** validation in the application protects the user (early, friendly messages);
+constraints in the database protect the data (no program, script or mistake can store a bad row).
+
+**Files:** `db/schema.sql`.
+
+**Used by:** the PostgreSQL repository (3.4) reads and writes this table.
+
+**To change:**
+- New column or rule on an existing table: `IF NOT EXISTS` will *not* apply it. Write an
+  `ALTER TABLE` statement (a migration) and run it once.
+- Start over while learning: `DROP TABLE expenses;` then apply `schema.sql` again.
+
+---
+
+## Step 3.3 — Connect from Python ✅
+
+**Goal:** our Python code can open a connection to the database, with the address coming from
+a setting and clear messages when something is wrong.
+
+**What we did:**
+
+- **`pyproject.toml`:** new dependency `psycopg[binary]` (installed 3.3.9), the PostgreSQL
+  *driver*: the library that speaks the database's network protocol.
+- **`src/expense_tracker/database.py`:**
+  - `get_database_url()` reads `EXPENSE_DATABASE_URL` and checks it. Missing, unreadable, or
+    pointing at another machine without encryption (`sslmode`) → `DatabaseConfigError`.
+  - `connect()` opens a connection (5-second timeout). Failure → `DatabaseUnavailableError`
+    with our own sentence, never the driver's raw text.
+  - `describe_target(url)` gives a printable "database X on host:port as user" with **no password**.
+  - `python -m expense_tracker.database` is a connection check: prints the server version, user,
+    database and how many rows the table holds.
+
+**The connection URL:**
+
+```text
+postgresql://expense_app@localhost:5432/expenses
+             └── user ──┘ └─ host ─┘└port┘└ database ┘
+```
+
+For this project locally: `export EXPENSE_DATABASE_URL=postgresql://expense_app@localhost:5432/expenses`
+
+**Verified:**
+
+| Check | Result |
+|---|---|
+| good URL | `Connected: PostgreSQL 17.6 (Homebrew), user 'expense_app', database 'expenses'` / `Table 'expenses' exists and holds 0 row(s).` |
+| variable not set | clear message with an example URL; exit 1 |
+| wrong port / unknown user / unknown database | `Could not connect to database … on …:… as …`; exit 1 |
+| URL containing a password, connection fails | the password does **not** appear in the output |
+| another machine, no `sslmode` | refused: `points to another machine without encryption` |
+| unreadable URL | `is not a valid PostgreSQL connection URL` (the value is not echoed) |
+| two inserts in one `with connect()` block, the second breaks a rule | **neither** is stored |
+| one insert in a block that finishes | stored |
+| `description = %s` given the text `x'; DROP TABLE expenses; --` | treated as plain text; 0 matches; table intact |
+
+**Two ideas this step introduces:**
+
+- **Transaction:** everything done inside one `with connect() as connection:` block succeeds
+  together or not at all. If the block ends normally the changes are *committed* (made
+  permanent); if it raises they are *rolled back* (undone). No half-finished state is ever stored.
+- **Parameters (`%s`):** values are sent to the database separately from the SQL text, so a value
+  can never be mistaken for a command. This is what prevents SQL injection. SQL is never built
+  by gluing strings together.
+
+**Key idea:** configuration comes from the environment, not the code. The same program can then
+point at a local, test or real database, and no address or password is ever committed.
+
+**Files:** `src/expense_tracker/database.py`, `pyproject.toml`.
+
+**Used by:** the PostgreSQL repository (3.4) calls `connect()` for every operation.
+
+**To change:**
+- Different database: change `EXPENSE_DATABASE_URL`. A database on another machine needs a
+  password in the URL and `?sslmode=verify-full`.
+- Many requests at once later: replace "one connection per operation" with a connection pool
+  (`psycopg_pool`) inside `connect()`.
+
+---
+
+## Step 3.4 — PostgreSQL repository ✅
+
+**Goal:** a second repository that stores expenses in PostgreSQL, interchangeable with the
+in-memory one, tested by itself before the server uses it.
+
+**What we did:**
+
+- **`repositories/postgres_expense_repository.py`** — class `PostgresExpenseRepository` with the
+  same five methods, same arguments, same return values:
+
+  | Method | In memory | PostgreSQL |
+  |---|---|---|
+  | `create(data)` | put in a dict | `INSERT … RETURNING …` |
+  | `find_all()` | the dict's values | `SELECT … ORDER BY created_at, id` |
+  | `find_by_id(id)` | dict lookup | `SELECT … WHERE id = %s` |
+  | `update(id, changes)` | replace the dict entry | `UPDATE … SET … WHERE id = %s RETURNING …` |
+  | `delete(id)` | remove from the dict | `DELETE … WHERE id = %s`, then `rowcount` |
+
+  - Every value is a `%s` parameter. Nothing is glued into SQL text.
+  - `update` builds its `SET` list only from `_UPDATABLE_COLUMNS`, a fixed allow-list in our
+    code. `id` and `created_at` are not on it, so they can't be changed.
+  - `_to_expense(row)` converts a row to the model: `Decimal` → `float`, `UUID` → text,
+    `created_at` → UTC.
+  - One connection and one transaction per method.
+- **`schemas/expense_schema.py`** — `Amount` now rounds to two decimals on the way in
+  (`10.999` → `11.0`; `0.004` → rejected as below 0.01). This settles the Step 3.2 finding: both
+  storages now agree, because the rounding happens before either sees the value.
+
+**Verified** by running one test battery against **both** repositories and comparing results:
+
+| Check | PostgreSQL | Same as in-memory |
+|---|---|---|
+| create returns the stored expense (UTC `created_at`, 36-character id) | ✅ | ✅ |
+| no description; amount 10.999 | `''`, `11.0` | ✅ |
+| `find_all` is oldest first | ✅ | ✅ |
+| `find_by_id`: existing / unknown UUID / `"abc"` | expense / `None` / `None` | ✅ |
+| partial update keeps other fields, `id`, `created_at` | ✅ | ✅ |
+| update of enums and date; clearing the description | ✅ | ✅ |
+| update that tries to set `id` and `created_at` | both ignored | ✅ |
+| update with no changes / unknown id | unchanged / `None` | ✅ |
+| delete: first time, again, garbage id | `True`, `False`, `False` | ✅ |
+
+13 of 13 comparisons identical. PostgreSQL-only checks:
+
+| Check | Result |
+|---|---|
+| description `x'); DROP TABLE expenses; --` | stored as that exact text; table intact |
+| update with a key `amount = 0; DROP TABLE expenses; --` | key ignored (not on the allow-list) |
+| update to category `PIZZA`, bypassing the schema | the database's own CHECK refuses it |
+| a second repository object reads what the first wrote | ✅ (the data lives in the database, not the object) |
+| rows left after the tests | 0 |
+| server tools (still in-memory) with the rounding rule | add 10.999 → 11.0; 0.001 rejected |
+
+**Found:**
+
+- Python rounds `5.555` to `5.55`, not `5.56`: a float can't hold 5.555 exactly. Harmless here,
+  and the reason real money code uses `Decimal` end to end. The model still uses `float`.
+- A database failure inside a method raises a `psycopg` error. Through the tools, the client
+  would see only the generic "Error executing tool …", which is safe but not helpful. To
+  improve in Step 3.5.
+
+**Key idea:** the two classes share an *interface* (the same methods with the same meaning).
+Code that depends only on the interface, here the service, works with either. That is why
+changing where data is stored will not touch the tools, the service or the client.
+
+**Files:** `src/expense_tracker/repositories/postgres_expense_repository.py`,
+`src/expense_tracker/schemas/expense_schema.py`.
+
+**Used by:** Step 3.5 hands this repository to the service.
+
+**To change:**
+- New column: add it to `db/schema.sql` (as an `ALTER TABLE` for an existing table), to
+  `_COLUMNS`, `_to_expense`, the `INSERT`, and `_UPDATABLE_COLUMNS` if it may be edited.
+- Queries that filter or total (e.g. by month): add a method here and to the in-memory class.
+
+---
+
+## Step 3.5 — Switch the server to PostgreSQL ✅
+
+**Goal:** the server stores expenses in PostgreSQL when told to, chosen by a setting and not by
+editing code; and a database problem produces a clear message, at startup or in mid-session.
+
+**The switch is one setting:**
+
+| `EXPENSE_DATABASE_URL` | Storage |
+|---|---|
+| set | PostgreSQL: expenses are kept |
+| not set | memory: expenses are lost when the server stops (as before) |
+
+(One variable instead of the planned separate `EXPENSE_STORAGE`: giving the address is already
+the decision.) The server prints which one it uses at startup:
+`[expense-mcp-server] Storage: PostgreSQL (database 'expenses' on localhost:5432 as 'expense_app')`.
+
+**What we did:**
+
+- **`repositories/base.py`** (new)
+  - `ExpenseStore`: a `Protocol` listing the methods every storage must have. A checklist, not a
+    parent class: both repositories fit it without inheriting anything.
+  - `StorageError`: "the storage failed for a technical reason".
+  - `create_expense_store()`: builds the storage chosen by the setting. For PostgreSQL it
+    connects and checks the table exists **at startup**.
+- **`repositories/postgres_expense_repository.py`**: every method is wrapped by
+  `@_storage_errors`, turning any database failure into `StorageError` and logging only the
+  error type and code to stderr (not the values, which are user data). Added `check_ready()`,
+  `describe()`, `persistent = True`.
+- **`repositories/expense_repository.py`**: `describe()`, `persistent = False`; the module-level
+  instance is gone (the service now builds its storage).
+- **`services/expense_service.py`**: takes any `ExpenseStore`; repository calls run inside
+  `with _storage():`, which turns `StorageError` into `StorageUnavailableError`, an
+  `ExpenseError` with a message for the user. The service still imports nothing from the driver.
+- **`tools/get_expenses.py`**: now also converts `ExpenseError` to `ToolError`. It had no error
+  handling because reading from memory could not fail; reading from a database can.
+- **`server/mcp_server.py`**: the instructions' "data is kept in memory only" line is added only
+  when that is true.
+- **`__main__.py`**: logs the storage line; a database that can't be reached at startup gives
+  one line and exit 1.
+- **`expense_client/connection.py`**: `EXPENSE_DATABASE_URL` added to `SERVER_ENV_VARS`, the
+  allow-list of variables the client passes to the server it launches. Without this the server
+  would never receive the setting.
+
+**How an error travels up the layers:**
+
+```text
+psycopg.OperationalError        database driver          (technical, may hold details)
+   → StorageError               repository               "storage failed"
+   → StorageUnavailableError    service (ExpenseError)   message for the user
+   → ToolError                  tool                     is_error=True in the MCP result
+```
+
+Each layer translates the error into its own terms, so no layer has to know the one below it.
+
+**Verified:**
+
+| Check | Result |
+|---|---|
+| setting absent | `Storage: in memory (…)` |
+| setting present | `Storage: PostgreSQL (database 'expenses' on localhost:5432 as 'expense_app')` |
+| wrong port at startup | `Could not start: Could not connect to database …`; server does not start |
+| table missing (stand-in connection) | `Connected, but the table 'expenses' does not exist. Create it with: …` |
+| **server process A adds an expense; a new process B lists it** | count 1, "Dinner": it survived the restart |
+| process B updates the amount; a new process C reads it | 950.0 |
+| process C deletes it, deletes again | deleted; then `Expense not found` |
+| future date / negative amount with PostgreSQL | still refused, same messages as before |
+| memory mode: add, restart, list | count 0, as before |
+| the client passes the setting to the server | yes |
+| database fails mid-session (a connection that raises, with a fake password in its text) | all four tools return `The expense storage is not available right now, so nothing was changed. Please try again in a moment.`; the fake password appears nowhere in the reply; the server keeps answering |
+| rows left afterwards | 0 |
+
+**Found while testing:**
+
+- `get_expenses` returned the bare `Error executing tool get_expenses` on a database failure
+  while the other three tools gave the clear message. Cause: it was the one tool with no
+  `except ExpenseError`. Fixed and re-tested.
+- I could not test "table missing" with a real second database: creating and dropping a scratch
+  database was blocked by a command hook on this Mac, so that check uses a stand-in connection.
+- The SDK logs a full traceback to stderr for unexpected tool errors, including the driver's
+  own error text. That stays on the server side (it is not sent to the client), but with a
+  real password in a connection error it would reach the server's log.
+
+**Key idea:** the storage changed and the tools, the business rules, the client and the LLM
+did not. The service depends on a list of methods, not on a particular class, so anything
+providing those methods can be plugged in.
+
+**Files:** `src/expense_tracker/repositories/base.py`, `postgres_expense_repository.py`,
+`expense_repository.py`, `services/expense_service.py`, `tools/get_expenses.py`,
+`server/mcp_server.py`, `__main__.py`, `src/expense_client/connection.py`,
+`src/expense_client/__main__.py`, `README.md`.
+
+**Used by:** Step 3.6 (the chat with PostgreSQL behind it).
+
+**To change:**
+- Use PostgreSQL: `export EXPENSE_DATABASE_URL=postgresql://expense_app@localhost:5432/expenses`
+  in the terminal that starts the chat (or the server). Back to memory: `unset EXPENSE_DATABASE_URL`.
+- A third storage (a file, SQLite): write a class with the `ExpenseStore` methods and add a
+  branch in `create_expense_store()`.
+
+---
+
+## Fix (01-12-2026) — Descriptions were being saved empty
+
+**Found by the user** while testing the chat against PostgreSQL: rows were saved, but every
+`description` was `''`, even for "I spent 450 on lunch today by UPI".
+
+**Cause:** when the description became optional, its field text was changed to start with
+"Optional. … Leave out if unknown." The LLM reads that text, and the small model then skipped
+the field every time. Reproduced with 7 sentences: 7 of 7 saved with an empty description.
+
+**Fix:**
+- `schemas/expense_schema.py`: the field text now says to fill it in from the user's words
+  whenever they say what the expense was for, and to use an empty string only with no hint.
+- `expense_client/grounding.py`: a description that is only a payment word ("Gpay", "Cash") is
+  blanked, since the model writes that when there is nothing to describe.
+
+**Verified** (memory mode, same 7 sentences): lunch, electricity bill, book, auto to office and
+Uber to the airport all saved with the right description.
+
+**Still imperfect (small-model behaviour, not fixed):**
+- "spent 75 gpay" was saved with the description `spent`.
+- "Movie tickets 600 with my credit card" was once not saved: the model sent the category
+  `ENTERTAINMENT`, the server rejected it, and the model told the user instead of retrying
+  with `OTHER`.
+
+**Key idea:** every word in a tool's schema is an instruction to the LLM. Changing a
+description is a behaviour change and needs re-testing like code.
+
+---
+
+## Fix (01-12-2026) — The database address is read from the `.env` file
+
+**Found by the user:** expenses "disappeared" three times. Each time the chat had been started
+from a terminal without `export EXPENSE_DATABASE_URL=…`, so the server silently used memory.
+The user's point was right: whether expenses are saved must not depend on how the chat is started.
+
+**Cause:** an environment variable set with `export` lives only in the terminal window where it
+was typed. PostgreSQL in Docker would not have changed this; the app would need the same
+setting. The fault was that the one URL was stored nowhere permanent.
+
+**Fix:**
+- `expense_tracker/database.py`: `load_env_file()` reads the project's `.env` file at startup and
+  fills in `EXPENSE_DATABASE_URL` and `EXPENSE_TIMEZONE` when they are not already set.
+  - Only those two keys are taken (an allow-list). Other lines, such as the client's LLM token,
+    are not loaded into the server.
+  - A real environment variable still wins over the file.
+  - `EXPENSE_ENV_FILE` names a different file, or empty for no file (used for testing).
+- `expense_tracker/__main__.py` and the `python -m expense_tracker.database` check call it first.
+- `expense_client/__main__.py`: the chat's first lines now say `Storage: PostgreSQL. Your
+  expenses are saved.` or `Storage: MEMORY ONLY…`, decided from what the **server** reports in
+  its instructions, not from the client's own environment.
+- `expense_client/connection.py`: `EXPENSE_ENV_FILE` added to the variables passed to the server.
+
+**One-time setup by the user** (Claude cannot touch that file on this Mac):
+`echo 'EXPENSE_DATABASE_URL=postgresql://expense_app@localhost:5432/expenses' >> .env`
+
+**Verified** with a separate test file (never the real `.env`):
+
+| Check | Result |
+|---|---|
+| no `export`, file has the URL | `Storage: PostgreSQL (…)` |
+| no `export`, no file | `Storage: in memory (…)` |
+| a real variable and the file disagree | the variable wins |
+| another line in the file (`SOME_OTHER_SECRET=…`) | not loaded into the server |
+| file path that does not exist | memory mode, no crash |
+| **chat started with no `export`** adds an expense; a second new chat lists it | saved, and shown by the second chat |
+| chat with neither | says `MEMORY ONLY` and shows the line to add |
+
+**Not verified by Claude:** reading the user's real `.env`. The user has to add the line and run
+the chat once.
+
+**Key idea:** configuration needs a permanent home. An `export` is fine for a one-off; anything
+the program needs every time belongs in a file it reads at startup.
+
+---
+
+## Step 3.6 — Test through the chat ⏳ in progress
+
+**Goal:** with the database address saved in `.env`, add expenses in the chat, leave, open it
+again from any terminal and find them still there; and see what the chat says when PostgreSQL
+is stopped.
+
+**Done so far:**
+
+| Check | By | Result |
+|---|---|---|
+| chat with the address exported: three expenses added | user | in the table with descriptions: lunch 300 CASH, phone bill 400 UPI, shirt 500 CARD (saved 17:50) |
+| chat started with **no export**, address from a settings file: add, then list from a second new chat | Claude, with a test file | saved, and listed by the second chat |
+
+**Still to do (the user's hands):**
+
+1. Add the line to the real `.env`:
+   `echo 'EXPENSE_DATABASE_URL=postgresql://expense_app@localhost:5432/expenses' >> .env`
+2. Start the chat from a fresh terminal with no `export`; it must say
+   `Storage: PostgreSQL. Your expenses are saved.` and list the three expenses above.
+3. Optional: stop PostgreSQL (`brew services stop postgresql@17`), start the chat and read the
+   message; start it again with `brew services run postgresql@17`.
+
+When these pass, mark the step ✅ and Phase 3 done.
+
+---
+
+## Where things stand (end of 01-12-2026)
+
+| Phase | State |
+|---|---|
+| 1. MCP server with four tools | done |
+| 2. Chat client with a local LLM | done |
+| 3. PostgreSQL storage | built and working; Step 3.6 (the user's final check) is open |
+
+**Suggested next, after 3.6:** "better queries": tools that total and filter in SQL (by month,
+by category), so the small LLM no longer does the arithmetic. Then, optionally, HTTP transport,
+multi-user auth and A2A.

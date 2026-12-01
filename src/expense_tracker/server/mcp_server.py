@@ -13,6 +13,7 @@ the repository, which the tools reach on their own.
 
 from mcp.server.mcpserver import MCPServer
 
+from expense_tracker.services.expense_service import expense_service
 from expense_tracker.tools.add_expense import register_add_expense_tool
 from expense_tracker.tools.delete_expense import register_delete_expense_tool
 from expense_tracker.tools.get_expenses import register_get_expenses_tool
@@ -32,9 +33,10 @@ SERVER_INSTRUCTIONS = (
     "- Dates are DD-MM-YYYY (e.g. 29-11-2026) and can't be in the future.\n"
     "- Every expense has an id. Call get_expenses to find the id before calling "
     "update_expense or delete_expense; never guess an id.\n"
-    "- delete_expense is permanent. Confirm with the user before calling it.\n"
-    "- Data is kept in memory only and is lost when the server restarts."
+    "- delete_expense is permanent. Confirm with the user before calling it."
 )
+# Added only when the storage is in memory, so the text is always true.
+IN_MEMORY_NOTE = "\n- Data is kept in memory only and is lost when the server restarts."
 
 
 def create_expense_mcp_server() -> MCPServer:
@@ -56,7 +58,8 @@ def create_expense_mcp_server() -> MCPServer:
     server = MCPServer(
         name=SERVER_NAME,
         version=SERVER_VERSION,
-        instructions=SERVER_INSTRUCTIONS,
+        instructions=SERVER_INSTRUCTIONS
+        + ("" if expense_service.storage_is_persistent else IN_MEMORY_NOTE),
     )
 
     # Each register function attaches one tool to the server (see the

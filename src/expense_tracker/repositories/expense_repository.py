@@ -17,6 +17,12 @@ _PROTECTED_FIELDS = {"id", "created_at"}
 
 
 class ExpenseRepository:
+    # Data lives in this process's memory, so it does not survive a restart.
+    persistent = False
+
+    def describe(self) -> str:
+        return "in memory (expenses are lost when the server stops)"
+
     def __init__(self) -> None:
         # id -> Expense. A dict gives fast lookup by id and keeps insertion order.
         self._expenses: dict[str, Expense] = {}
@@ -52,6 +58,3 @@ class ExpenseRepository:
     def delete(self, expense_id: UUID | str) -> bool:
         return self._expenses.pop(str(expense_id), None) is not None
 
-
-# One shared instance for the whole server process.
-expense_repository = ExpenseRepository()

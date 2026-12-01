@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=2.3,<3",
     "tzdata",  # time-zone database; Windows has none built in (needed for Asia/Kolkata)
+    "psycopg[binary]>=3.2,<4",  # PostgreSQL driver (Phase 3)
     "huggingface_hub>=2.5,<3",  # client for hosted LLMs (Phase 2)
     "python-dotenv>=1.2,<2",  # reads the git-ignored .env file holding HF_TOKEN
     # Runs an LLM locally on Apple-silicon Macs (Phase 2). Skipped on other systems.

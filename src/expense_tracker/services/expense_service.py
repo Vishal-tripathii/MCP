@@ -10,16 +10,14 @@ tools turn them into MCP error results.
 """
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from expense_tracker.models.expense import DATE_FORMAT, Expense
-from expense_tracker.repositories.expense_repository import (
-    ExpenseRepository,
-    expense_repository,
-)
+from expense_tracker.repositories.base import ExpenseStore, StorageError, create_expense_store
 from expense_tracker.schemas.expense_schema import AddExpenseInput, UpdateExpenseInput
 
 # The user's time zone, used to decide what "today" is. Override with the
@@ -47,6 +45,30 @@ class FutureExpenseDateError(ExpenseError):
         )
 
 
+class StorageUnavailableError(ExpenseError):
+    """The storage (e.g. the database) failed. Nothing about the request was wrong."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The expense storage is not available right now, so nothing was changed. "
+            "Please try again in a moment."
+        )
+
+
+@contextmanager
+def _storage() -> Iterator[None]:
+    """Wrap a repository call: a technical storage failure becomes an ExpenseError.
+
+    Without this, a database outage would reach the client as a bare
+    "Error executing tool". With it, the client (and the LLM) gets a sentence
+    that says what happened and that it was not their fault.
+    """
+    try:
+        yield
+    except StorageError as error:
+        raise StorageUnavailableError() from error
+
+
 # ---- Service ------------------------------------------------------------------
 
 
@@ -60,7 +82,7 @@ def _load_timezone(name: str) -> ZoneInfo:
 class ExpenseService:
     def __init__(
         self,
-        repository: ExpenseRepository,
+        repository: ExpenseStore,  # any storage with the ExpenseStore methods
         timezone_name: str = DEFAULT_TIMEZONE,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -82,28 +104,44 @@ class ExpenseService:
 
     def add_expense(self, data: AddExpenseInput) -> Expense:
         self._reject_future_date(data.expense_date)
-        return self._repository.create(data)
+        with _storage():
+            return self._repository.create(data)
 
     def get_expenses(self) -> list[Expense]:
-        return self._repository.find_all()
+        with _storage():
+            return self._repository.find_all()
 
     def update_expense(self, expense_id: UUID | str, data: UpdateExpenseInput) -> Expense:
         changes = data.changes()
         if "expense_date" in changes:
             self._reject_future_date(changes["expense_date"])
 
-        updated = self._repository.update(expense_id, changes)
+        with _storage():
+            updated = self._repository.update(expense_id, changes)
         if updated is None:
             raise ExpenseNotFoundError(expense_id)
         return updated
 
     def delete_expense(self, expense_id: UUID | str) -> None:
-        if not self._repository.delete(expense_id):
+        with _storage():
+            deleted = self._repository.delete(expense_id)
+        if not deleted:
             raise ExpenseNotFoundError(expense_id)
 
+    @property
+    def storage_is_persistent(self) -> bool:
+        """True when expenses survive a restart (PostgreSQL), False for memory."""
+        return self._repository.persistent
 
-# One shared instance for the whole server process.
+    def describe_storage(self) -> str:
+        """One line saying where expenses are kept, for the startup log."""
+        return self._repository.describe()
+
+
+# One shared instance for the whole server process. The storage is chosen here,
+# once, from the settings (see repositories/base.py). Nothing else in the server
+# needs to change when the storage does.
 expense_service = ExpenseService(
-    expense_repository,
+    create_expense_store(),
     timezone_name=os.environ.get("EXPENSE_TIMEZONE", DEFAULT_TIMEZONE),
 )
