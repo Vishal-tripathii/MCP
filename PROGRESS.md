@@ -20,8 +20,8 @@ no Step 1.4.
 
 | Phase | Goal | Status |
 |---|---|---|
-| 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | In progress — next: **Step 1.13** |
-| 2 | MCP client that discovers and calls the tools | Not started |
+| 1 | Standalone Expense MCP server (4 tools, stdio, tested with MCP Inspector) | Done (Parts 11–12 skipped) |
+| 2 | Our own MCP client + a local LLM (Hugging Face `mlx-lm`) that calls the tools | Done (Steps 2.1–2.5) — next: **PostgreSQL** |
 
 ## Key decisions
 
@@ -565,20 +565,792 @@ form a clear risk ladder: `get_expenses` (read-only) → `add_expense` (adds) �
 
 ---
 
-## Step 1.13 — Create the MCP server ⏳ next
+## Step 1.13 — Create the MCP server ✅
 
-**Goal:** `server/mcp_server.py`: create the one `MCPServer` (name, version, instructions for
-clients) and call the four `register_*_tool` functions.
+**Goal:** create the one `MCPServer` and attach the four tools to it, so there is a single
+object that answers "who are you?" and "what can you do?".
+
+**What we did:** `server/mcp_server.py`:
+
+- **`create_expense_mcp_server() -> MCPServer`** builds the server, calls the four
+  `register_*_tool(server)` functions and returns it.
+- **Identity constants:** `SERVER_NAME = "expense-mcp-server"`, `SERVER_VERSION = "1.0.0"`.
+- **`SERVER_INSTRUCTIONS`:** a short guide sent to every client when it connects. It covers what
+  spans several tools: dates are `DD-MM-YYYY` and not in the future, call `get_expenses` to find
+  an id before `update_expense`/`delete_expense`, delete is permanent, data is in memory only.
+- It is a **function**, not a module-level `server = ...`, so importing the file does nothing and
+  each caller (entry point, test) gets its own server.
+- It only **builds** the server. Choosing the transport and running it is Step 1.14.
+
+**What a client gets from this file:**
+
+| Client request | Answered with |
+|---|---|
+| `initialize` | name, version, instructions, capabilities |
+| `tools/list` | the four tools, in registration order |
+| `tools/call` | routed to the matching tool function |
+
+**Verified** through an in-memory MCP client (`mcp.Client(create_expense_mcp_server())`):
+
+| Check | Result |
+|---|---|
+| server info | name `expense-mcp-server`, version `1.0.0`, instructions match |
+| `tools/list` | exactly `add_expense`, `get_expenses`, `update_expense`, `delete_expense`, each with its schema and annotations |
+| prompts / resources | 0 / 0 (we expose tools only) |
+| add → get → update → get → delete → get | all succeed; list ends empty |
+| future date `01-01-2099` | error: `Expense date 01-01-2099 is in the future (today is 01-12-2026)` |
+| delete the same id again | error: `Expense not found: <id>` |
+| unknown tool `no_such_tool` | error: `Unknown tool: no_such_tool` |
+| `get_expenses` after those errors | works: the server survived |
+| importing the module | prints nothing (stdout stays clean for stdio) |
+
+**Found while testing:**
+
+- Two servers from `create_expense_mcp_server()` are separate objects but **share one data
+  store**: an expense added through one is visible through the other. The tools import the single
+  `expense_service` instance, so "fresh server" does not mean "fresh data". Fine for one running
+  server; a future `pytest` suite must reset the store between tests (or the factory must accept
+  a service).
+- The server advertises `prompts` and `resources` capabilities although both lists are empty.
+  That is the SDK's default, not something we set.
+- This machine is macOS, so the venv Python is `.venv/bin/python` (the Windows path in earlier
+  steps is `.venv\Scripts\python`). `.venv` was recreated here with `python3.14 -m venv .venv`
+  and `pip install -e .`.
+
+**Key idea:** the server is a catalogue, not the logic. It knows *which* capabilities exist and
+who it is; it has no idea expenses live in a dict. Swapping storage for PostgreSQL later won't
+touch this file.
+
+**Files:** `src/expense_tracker/server/mcp_server.py`.
+
+**Used by:** stdio entry point (1.14); Inspector testing (1.17–1.22); the Phase 2 client.
+
+**To change:**
+- New tool: write `tools/<name>.py` with a `register_<name>_tool(server)` function and add one
+  call here.
+- Guidance for LLMs that spans tools: edit `SERVER_INSTRUCTIONS`. Rules for a single tool go in
+  that tool's `description` instead.
+- New release: bump `SERVER_VERSION` (and `version` in `pyproject.toml`).
 
 ---
 
-## Remaining Phase 1 steps
+## Step 1.14 — stdio entry point ✅
 
-| Step | What |
+**Goal:** make the server startable: `python -m expense_tracker` runs it over stdio.
+
+**What we did:** `__main__.py` (the file Python runs for `python -m <package>`):
+
+- **`main() -> int`** builds the server, runs it with `server.run(transport="stdio")` and returns
+  the exit code (`0` normal stop, `1` could not start). The last line is `sys.exit(main())`.
+- **`log(message)`** prints to **stderr** with a `[expense-mcp-server]` prefix. Nothing in the
+  project prints to stdout.
+- **Startup failure:** the server import sits *inside* `main()`. Importing it loads the service,
+  which reads `EXPENSE_TIMEZONE` immediately, so a bad value raises `ValueError` during the
+  import. Importing inside the `try` lets us print one clear line and exit `1` instead of a
+  traceback. Only `ValueError` (a config mistake) is caught; any other exception is a bug and
+  keeps its traceback.
+- **Stopping:** Ctrl+C is caught and treated as a normal stop. `server.run()` also returns by
+  itself when the client closes stdin (disconnects).
+- **`pyproject.toml`:** `[project.scripts] expense-mcp-server = "expense_tracker.__main__:main"`
+  installs an `expense-mcp-server` command that does the same as `python -m expense_tracker`.
+  (Needs `pip install -e .` again after adding it.)
+
+**How stdio works:**
+
+```text
+MCP client  ── starts the server as a child process
+   │  writes JSON-RPC requests  ──► server's stdin
+   ◄── reads JSON-RPC replies   ──  server's stdout   (protocol only, nothing else)
+                                    server's stderr   (logs, diagnostics)
+```
+
+**Verified** by launching the server as a **real subprocess** (first test through the actual
+transport, not in memory):
+
+| Check | Result |
 |---|---|
-| 1.14 | stdio entry point (`__main__.py`) |
-| 1.15–1.16 | Run the server |
-| 1.17–1.22 | Test with MCP Inspector |
-| 1.P10 | Failure testing |
-| 1.P11 | Acceptance checklist |
-| 1.P12 | Concept questions |
+| `mcp.Client(StdioServerParameters(command=".venv/bin/python", args=["-m", "expense_tracker"]))` | connects; name `expense-mcp-server`, version `1.0.0`; 4 tools |
+| add → update → get → bad amount → delete → get, over stdio | all correct; bad amount rejected; list ends empty |
+| same run via the `expense-mcp-server` command | identical results |
+| raw JSON-RPC written to stdin by hand (`initialize`, `tools/list`, `tools/call`) | every stdout line is valid JSON; nothing extra on stdout |
+| started with no client, left 2 s | still running, silent on stdout |
+| Ctrl+C (SIGINT) | stderr `Stopped by Ctrl+C.`; exit `0` |
+| stdin closed (client disconnects) | stderr `Client disconnected. Stopped.`; exit `0` |
+| `EXPENSE_TIMEZONE=Mars/Olympus` | stderr `Could not start: Unknown time zone 'Mars/Olympus' (set EXPENSE_TIMEZONE correctly)`; exit `1`; stdout empty |
+| `EXPENSE_TIMEZONE=Europe/London` | starts normally |
+
+**Found while testing:**
+
+- The SDK writes its own log lines to stderr too (e.g. `INFO Tool 'add_expense' rejected
+  arguments: ['amount']` on a validation failure), so they don't disturb the protocol either.
+- Each launch is a new process with an empty store: the two test runs above did not see each
+  other's expenses. This is what Steps 1.15–1.16 explain for Inspector.
+
+**Key idea:** in a stdio server, stdout belongs to the protocol. One stray `print()` puts
+non-JSON text into the message stream and the client can no longer parse it. Humans read stderr.
+
+**Files:** `src/expense_tracker/__main__.py`, `pyproject.toml`.
+
+**Used by:** running the server (1.15–1.16); MCP Inspector (1.17–1.22); the Phase 2 client,
+which launches this same command.
+
+**To change:**
+- Different transport later (HTTP): change the `server.run(...)` call here; tools, service and
+  repository stay as they are.
+- More detailed logging: use the `logging` module with a stderr handler instead of `log()`.
+- New startup setting: read and validate it before `server.run()`, and report a bad value the
+  same way (`log(...)`, `return 1`).
+
+---
+
+## Steps 1.15–1.16 — Run the server ✅
+
+**Goal:** start the server by hand, see what a stdio server looks like while running, and
+understand why MCP Inspector launches its own copy.
+
+**What we did:** no new code. Ran the server and observed it.
+
+**How to run it** (from the repo root):
+
+| Command | Notes |
+|---|---|
+| `.venv/bin/python -m expense_tracker` | macOS/Linux (Windows: `.venv\Scripts\python -m expense_tracker`) |
+| `.venv/bin/expense-mcp-server` | the installed command; same thing |
+
+It prints one line on **stderr** and then waits. That is correct: it is not a chat prompt, it is
+waiting for JSON-RPC messages on stdin. Stop it with Ctrl+C.
+
+**Where the `expense-mcp-server` command comes from:** `pip install -e .` reads
+`[project.scripts]` in `pyproject.toml` and writes a small launcher file,
+`.venv/bin/expense-mcp-server`, that does `from expense_tracker.__main__ import main` and
+`sys.exit(main())`. `pyproject.toml` is read only at install time, never while the server runs.
+
+**Verified:**
+
+| Check | Result |
+|---|---|
+| start with no client | stderr: `expense-mcp-server 1.0.0 running on stdio. Waiting for a client (Ctrl+C to stop).`; stdout silent |
+| pipe in the junk line `hello`, then a real `ping` request | junk ignored; `ping` answered with `{"jsonrpc":"2.0","id":1,"result":{}}`; server survived |
+| stdin closes | `Client disconnected. Stopped.`; exit `0` |
+| two server processes: add an expense in A, list in B | A count `1`, B count `0` |
+| start a third process afterwards | count `0`: data does not survive a restart |
+
+**Key idea:** with stdio, a server is a **child process of its client**. There is no port and no
+address to connect to, so a client can't "join" a server you started in another terminal; it
+starts its own. Inspector does exactly that. So a server you run by hand is only a smoke test
+("does it start?"), and each process has its own in-memory store.
+
+```text
+Terminal:   you ──► server process #1   (store #1)
+Inspector:  Inspector ──► server process #2   (store #2)   ← the one you test
+```
+
+**Files:** none changed.
+
+**Used by:** Inspector testing (1.17–1.22) uses the same launch command.
+
+**To change:**
+- Several clients sharing one server and one store needs a network transport (HTTP), not stdio.
+- Data that survives a restart needs real storage (PostgreSQL, later phase).
+
+---
+
+## Steps 1.17–1.22 — Test with MCP Inspector ✅
+
+**Goal:** use a real, independent MCP client (MCP Inspector) to discover and call the four tools.
+
+**What we did:** no new code. Started Inspector and used its web UI.
+
+**How to start it** (from the repo root, macOS):
+
+```bash
+npx @modelcontextprotocol/inspector .venv/bin/python -m expense_tracker
+```
+
+Everything after `inspector` is the command Inspector uses to launch **its own copy** of the
+server over stdio. It prints a link (`http://127.0.0.1:6274?MCP_INSPECTOR_API_TOKEN=...`) to
+open in the browser. Stop it with Ctrl+C in that terminal.
+
+There is also a no-browser mode, handy for a quick check:
+`npx @modelcontextprotocol/inspector --cli .venv/bin/python -m expense_tracker --method tools/list`
+(each `--cli` run starts a new server, so data doesn't carry over between runs).
+
+**Where the UI comes from:** Inspector is a ready-made web app from the MCP project, downloaded
+by `npx`. We wrote no frontend. Everything specific on screen came from our server's replies:
+
+| On screen | Source |
+|---|---|
+| title `expense-mcp-server` | `SERVER_NAME`, in the `initialize` reply |
+| `Tools (4)` and their names | the four `register_*_tool` calls, in the `tools/list` reply |
+| field help text, e.g. "Amount spent; must be greater than 0" | descriptions on the schema types |
+| number box / dropdowns / red `*` | the JSON Schema: number type, enums, `required` list |
+
+**Verified** in Inspector (web UI v2.13.0 shown in its footer):
+
+| Step | Action | Result |
+|---|---|---|
+| 1.17 | connect over STDIO | connected; `initialize` OK |
+| 1.18 | Tools tab | 4 tools listed with descriptions and generated input forms |
+| 1.19 | `add_expense` (23, TRAVEL, "weg", CASH, 01-12-2026) | expense created with id `22ee6148-…` |
+| 1.20 | `get_expenses` | `count: 1`; `expense_date` `01-12-2026`; `created_at` `2026-12-01T06:37:11Z` (UTC = 12:07 IST) |
+| 1.21 | `update_expense` with that id, then `get_expenses` | worked (reported by the user) |
+| 1.22 | `delete_expense` with that id, then `get_expenses` | worked (reported by the user) |
+
+Also confirmed from the command line: `--cli ... --method tools/list` returns all four tools with
+their full schemas.
+
+**Noticed:**
+
+- A tool result shows the same data twice: **Results** is the text form (`content`), for LLMs and
+  text-only clients; **Structured Output** is real JSON (`structuredContent`), for programs. The
+  SDK builds both from the object the tool returns.
+- Prompts and Resources tabs are empty: we expose tools only.
+
+**Key idea:** a server describes its tools well enough (`tools/list` + JSON Schema) that a client
+it has never seen can build a working form, with no code shared between them. An LLM host uses
+that same description to decide how to call the tools.
+
+**Files:** none changed.
+
+**Used by:** Part 10 (failure testing) uses the same Inspector session.
+
+**To change:**
+- Inspector shows whatever the server reports, so to change a label, help text or dropdown, edit
+  the tool's description or the schema types and reconnect.
+
+---
+
+## Part 10 — Failure testing ✅
+
+**Goal:** send wrong input on purpose and confirm two things each time: the client gets a clear
+error, and the server keeps running.
+
+**What we did:** no new code. The user tried six bad inputs in MCP Inspector; the full list was
+also run against the real server process over stdio to record the exact messages.
+
+**Verified:**
+
+| Bad input | Error returned | Caught by | Inspector |
+|---|---|---|---|
+| amount `-100` | `amount: Input should be greater than 0` | schema | ✅ user |
+| amount `0` | `amount: Input should be greater than 0` | schema | ✅ user |
+| date `2026-11-29` (ISO order) | `expense_date: Date must be a real date in DD-MM-YYYY format` | schema | ✅ user |
+| date `01-01-2099` | `Expense date 01-01-2099 is in the future (today is 01-12-2026)` | service | ✅ user |
+| delete id `abc` | `id: Input should be a valid UUID` | schema | ✅ user |
+| delete unknown UUID | `Expense not found: <id>` | service | ✅ user |
+| `get_expenses` afterwards | works: the server survived | | ✅ user |
+| category `PIZZA` | `category: Input should be 'FOOD', 'TRAVEL', 'SHOPPING', 'BILLS' or 'OTHER'` | schema | stdio script |
+| description missing | `description: Field required` | schema | stdio script |
+| date `31-02-2026` (impossible) | `expense_date: Date must be a real date in DD-MM-YYYY format` | schema | stdio script |
+| update with only an id | `Provide at least one field to update` | schema | stdio script |
+| update unknown UUID | `Expense not found: <id>` | service | stdio script |
+| `get_expenses` on an empty store | `{"expenses": [], "count": 0}`, not an error | | stdio script |
+| add an expense, restart the server | count `0`: data is gone | | stdio script |
+
+Every error came back as a normal tool result with `is_error=true`; none stopped the server.
+Invalid category and missing description can't be typed into Inspector's form (dropdown, required
+field), which is why those were sent by script.
+
+**Key idea:** there are two lines of defence, and they answer different questions.
+
+| Layer | Question | Example |
+|---|---|---|
+| Schema (types, checked by the SDK before the tool runs) | Is this input well-formed? | amount > 0, real date, valid UUID |
+| Service (business rules) | Is this request allowed right now? | date not in the future, expense exists |
+
+A tool error is an *answer*, not a crash: the client (or an LLM) reads the message and can fix the
+input and try again.
+
+**Files:** none changed.
+
+**Used by:** nothing directly; Phase 2's LLM relies on these error messages to correct itself.
+
+**To change:**
+- Wording of a schema error: adjust the type in `schemas/expense_schema.py` (Step 1.6).
+- Wording of a business-rule error: the exception classes in `services/expense_service.py` (Step 1.8).
+
+---
+
+## Parts 11–12 — Acceptance checklist and concept questions ⏭ skipped
+
+Skipped at the user's request (01-12-2026) to move on to real LLM calls. Nothing was to be built
+in these parts; the checklist items were already proven in Steps 1.13–1.22 and Part 10. The
+concept questions are listed in HANDOFF.md if wanted later.
+
+---
+
+# Phase 2 — MCP client + LLM
+
+**Goal:** our own Python program that connects to the expense server, discovers its tools and
+lets an LLM choose and call them from plain sentences ("I spent 850 on dinner yesterday").
+
+**Decisions:**
+
+| Decision | Choice | Why |
+|---|---|---|
+| LLM | A small model run **locally** with Hugging Face's `mlx-lm` library (Qwen3 4B, 2.28 GB) | Free and private. The hosted service was tried first but free accounts have no credit (Step 2.2) |
+| Token | Only for the optional hosted provider: fine-grained, inference only; in a git-ignored `.env` as `HF_TOKEN` | Least access; never in code, chat or git. The local model needs no token |
+| Storage | Still in-memory | The LLM doesn't need a database; PostgreSQL (Docker) comes after |
+
+---
+
+## Step 2.1 — MCP client that lists and calls the tools ✅
+
+**Goal:** our own program that does what Inspector did: start the server, ask what tools it has,
+and call them. No LLM yet.
+
+**What we did:** a new package `src/expense_client/`, separate from the server package. It never
+imports `expense_tracker`; everything it knows about the tools it learns over the protocol.
+
+- **`connection.py`**
+  - `expense_server_parameters()` builds the launch recipe: command `sys.executable` (the Python
+    running the client, so no hard-coded path) with arguments `-m expense_tracker`.
+  - `connect_to_expense_server()` returns `mcp.Client(...)` for use with `async with`. Entering
+    the block starts the server process and does the handshake; leaving it stops the server.
+  - `SERVER_ENV_VARS = ("EXPENSE_TIMEZONE",)`: the only extra environment variables passed on
+    to the server.
+- **`demo_tools.py`** (`python -m expense_client.demo_tools`): prints the server's name, version
+  and instructions, lists the tools with their arguments, then runs add → get → update → a bad
+  add → delete → get.
+- **`pyproject.toml`:** added `src/expense_client` to the packages (then `pip install -e .`).
+
+**The three things a client does:**
+
+| Client action | Protocol message | In code |
+|---|---|---|
+| Connect | `initialize` | `async with connect_to_expense_server() as client:` |
+| Discover | `tools/list` | `await client.list_tools()` |
+| Use | `tools/call` | `await client.call_tool("add_expense", {...})` |
+
+**Verified** by running `.venv/bin/python -m expense_client.demo_tools`:
+
+| Check | Result |
+|---|---|
+| connect | `Connected to: expense-mcp-server 1.0.0`; instructions printed |
+| discover | 4 tools; arguments read from the schema, optional ones marked `?` (e.g. `update_expense(id, amount?, ...)`) |
+| add → get → update | expense created, listed, amount changed 850 → 950; same id |
+| add with amount `-5` | comes back as a result with `is_error=True` and the validation message; no exception in the client |
+| delete → get | `deleted: true`; list empty |
+| after the block | server prints `Client disconnected. Stopped.` |
+| environment passed to the server | only `HOME`, `LOGNAME`, `PATH`, `SHELL`, `USER` (+ `EXPENSE_TIMEZONE` when set); a test variable `SECRET_DEMO` was **not** passed |
+| `EXPENSE_TIMEZONE=Mars/Olympus` | reaches the server, which refuses to start with its clear message |
+
+**Found while testing:**
+
+- When the server fails to start, the client currently shows a long traceback ending in
+  `MCPError: Connection closed`. The server's own one-line reason is printed just above it.
+  Acceptable for a demo; the chat program (Step 2.5) should catch this and show one clean line.
+- The server's stderr lines appear in the client's terminal, because a child process shares
+  the parent's stderr by default.
+
+**Key idea:** the client has no built-in knowledge of the server. Tool names, descriptions and
+argument rules all arrive in the `tools/list` reply. That is why the same client code could talk
+to any MCP server, and why an LLM can be handed that list and work out what to call.
+
+**Files:** `src/expense_client/__init__.py`, `src/expense_client/connection.py`,
+`src/expense_client/demo_tools.py`, `pyproject.toml`.
+
+**Used by:** every later Phase 2 step connects through `connect_to_expense_server()`.
+
+**To change:**
+- Different server or launch command: edit `expense_server_parameters()`.
+- Server needs another setting from the environment: add its name to `SERVER_ENV_VARS`.
+
+---
+
+## Step 2.2 — First LLM call ✅
+
+**Goal:** get one answer from an LLM, called from our own Python code. No MCP, no tools.
+
+**How we got to a local model** (three attempts, kept here because each taught something):
+
+| Attempt | Result |
+|---|---|
+| Hosted Hugging Face model with the user's token | `403`: the token lacked the "Make calls to Inference Providers" permission (fixed), then `402`: **free accounts get no monthly credits** |
+| Ollama (local) | `brew install ollama` fails on macOS 14 (no prebuilt package; source build needs full Xcode). Not installed |
+| **`mlx-lm`** (Hugging Face/Apple Python library, `pip install`) | **works**: runs a model downloaded from huggingface.co on the M2 |
+
+Hugging Face is two things: a paid **hosted service**, and free **libraries + model downloads**
+that run on your own machine. We use the second.
+
+**What we did** (all in `src/expense_client/`):
+
+- **`settings.py`** — `load_llm_settings()` returns `LLMSettings(provider, model, base_url, token)`.
+  - `EXPENSE_LLM_PROVIDER=local` (default): address `http://localhost:8080/v1`, model
+    `mlx-community/Qwen3-4B-Instruct-2507-4bit` (Qwen3, 4 billion parameters, compressed to
+    2.28 GB, Apache-2.0). No token; the secrets file is not read at all.
+  - `EXPENSE_LLM_PROVIDER=huggingface`: hosted, needs `HF_TOKEN` and account credit.
+  - `EXPENSE_LLM_MODEL` overrides the model. The local address must be `https`, or `http` on
+    this computer only.
+- **`local_model.py`** (`python -m expense_client.local_model`) starts `mlx-lm`'s model server
+  on `127.0.0.1:8080` with web-page access restricted. Leave it running in its own terminal.
+- **`llm.py`** — `create_llm_client(settings)` and `chat(client, settings, messages)`. The same
+  code talks to either provider because both use the "chat completions" format. Failures
+  become one plain sentence (`LLMError`); the raw server response is never shown.
+- **`demo_llm.py`** (`python -m expense_client.demo_llm ["question"]`) sends one question and
+  prints the answer and token counts.
+- **`pyproject.toml`:** dependencies `huggingface_hub`, `python-dotenv`, and `mlx-lm` (Apple
+  silicon only).
+
+**Three programs now:**
+
+```text
+our client ──(MCP, stdio)────────────►  expense MCP server   (the tools)
+    │
+    └──────(chat completions, HTTP)──►  local model server   (the LLM)
+```
+
+The LLM and the MCP server never talk to each other; our client sits between them.
+
+**Verified:**
+
+| Check | Result |
+|---|---|
+| first question ("what is MCP?"), includes loading the model | answered in 4.7 s; `22 in + 35 out = 57` tokens |
+| second question, model already loaded | 7.8 s for a 186-token answer |
+| "I spent 850 rupees on dinner yesterday by UPI. Please record it." | the model only *describes* how to record it and suggests a spreadsheet: it has no way to reach our server yet |
+| model server not running | `Could not reach the local model server ... Start it in another terminal with: ...`, exit 1 |
+| unknown provider / unencrypted remote address / hosted without token | each rejected with a clear message |
+| hosted provider with a fake token | `Hugging Face rejected the token (401)` |
+| preview for Step 2.3: same sentence **with** the `add_expense` tool description attached | the model asked for `add_expense` with amount 850, FOOD, "Dinner", UPI in 3.6 s, **but with the wrong date** (`11-01-2026` instead of `30-11-2026`) |
+
+**Found while testing:**
+
+- **The small model is bad at date arithmetic.** Told "today is 01-12-2026", it turned
+  "yesterday" into `11-01-2026`. Later steps must not rely on it to work out dates: give it
+  today's and yesterday's dates explicitly, and let the server's validation catch the rest.
+- The model download took about 10 minutes; it is stored once in `~/.cache/huggingface/hub`.
+- Memory: about 32% of system memory was free with the model loaded (8 GB Mac). Keep Docker
+  Desktop closed while the model runs.
+- On this Mac Claude is not allowed to run code that reads the token file, so the hosted
+  provider can only be run by the user.
+
+**Key idea:** an LLM by itself only produces text. Asked to record an expense, it can talk about
+recording but cannot do it. Tools are what turn its text into actions, which is the next step.
+
+**Files:** `src/expense_client/settings.py`, `llm.py`, `local_model.py`, `demo_llm.py`, `pyproject.toml`.
+
+**Used by:** Steps 2.3–2.5 all call `chat()`.
+
+**To change:**
+- Different local model: set `EXPENSE_LLM_MODEL` to another `mlx-community/...` name (it must
+  support tool calling), in the terminal that starts the model server **and** the one running the client.
+- Hosted instead of local: `EXPENSE_LLM_PROVIDER=huggingface` (after adding account credit).
+
+---
+
+## Step 2.3 — Give the LLM our tools ✅
+
+**Goal:** hand the LLM the server's real tool list together with a sentence, and see it answer
+"call `add_expense` with these arguments". The request is only printed; nothing is run yet.
+
+**What we did** (all in `src/expense_client/`):
+
+- **`tool_format.py`** — `mcp_tools_to_llm_tools(tools)` re-wraps each MCP tool for the LLM:
+
+  | MCP (`tools/list`) | LLM API |
+  |---|---|
+  | `name` | `function.name` |
+  | `description` | `function.description` |
+  | `input_schema` | `function.parameters` |
+
+  It also writes out `$ref` shortcuts in the schema (Pydantic stores the category list once
+  under `$defs`), so the allowed values sit directly on the field where a small model can't miss
+  them. The original schema object is not modified.
+- **`llm.py`** — `chat()` gained a `tools` argument, and now uses `temperature=0` (always the
+  most likely answer: consistency over creativity for picking tools).
+- **`prompts.py`** — `build_system_message()`: the standing instructions sent before the user's
+  sentence. Contains routing rules (which tool for which kind of request) and today, yesterday
+  and the day before as ready-made dates in the user's time zone.
+- **`demo_tool_choice.py`** (`python -m expense_client.demo_tool_choice ["sentence"]`): gets the
+  tools from the server over MCP, sends them with the sentence, prints the LLM's decision.
+
+**What comes back from the LLM** is one of two things:
+
+| Reply | Meaning |
+|---|---|
+| `message.tool_calls` = `[{name, arguments}]` | "please run this tool"; `arguments` is JSON **text** written by the model |
+| `message.content` = text | a normal answer, or a question back to the user |
+
+**Verified** with the local model (final wording of the system message):
+
+| Sentence | LLM's decision |
+|---|---|
+| I spent 850 rupees on dinner yesterday, paid by UPI. | `add_expense` 850, FOOD, "Dinner", UPI, `30-11-2026` |
+| Bought groceries for 430 cash the day before yesterday | `add_expense` 430, FOOD, "Groceries", CASH, `29-11-2026` |
+| Paid 1200 by card for an Uber to the airport today | `add_expense` 1200, TRAVEL, CARD, `01-12-2026` |
+| Electricity bill 2300 paid through UPI | `add_expense` 2300, BILLS, UPI, today |
+| Show me all my expenses / How much did I spend on food? | `get_expenses` |
+| Delete my dinner expense / Change the dinner amount to 950 | `get_expenses` first (to find the id) |
+| Hello, what can you do? | answers in words, no tool |
+| I spent some money on shoes | asks for the missing details, no tool |
+
+Other checks: about 5 s per sentence, of which ~1,200 tokens are the tool descriptions sent
+every time; an empty sentence is rejected before anything is sent; after the demo the server's
+store is still empty (count 0), so nothing was run.
+
+**Found while testing: the wording of the system message decides whether a small model works.**
+
+| System message | Correct out of 10 |
+|---|---|
+| First draft: general role + dates + the server's instructions text | wrong on two of the first three tried: "I spent 850 on dinner yesterday" and the groceries sentence both got `get_expenses` |
+| Routing rules ("spent/paid/bought → `add_expense` right away") | 9 (asked the user for an id on delete) |
+| Routing rules + the server's instructions text appended | 8 (the extra text made it worse) |
+| Routing rules + "your FIRST step is always `get_expenses` … never ask the user for an id" | **10** (used) |
+
+Consequences:
+- The server's `instructions` text is **not** passed to this model, although that is the usual
+  thing to do. It repeats the rules in other words and lowered the score. Explained in `prompts.py`.
+- With the dates supplied ready-made, the date mistakes from Step 2.2 disappeared.
+- Ten sentences is a small test. Expect other phrasings to go wrong sometimes; the server's
+  validation remains the safety net.
+
+**Key idea:** the LLM never runs a tool. It only produces a *request*, as data: a tool name and
+arguments. The program around it decides whether to carry that request out. That separation is
+where all control (checking, confirming, refusing) lives.
+
+**Files:** `src/expense_client/tool_format.py`, `prompts.py`, `demo_tool_choice.py`, `llm.py`.
+
+**Used by:** Step 2.4 runs the requested tool; Step 2.5 reuses the system message and tool list.
+
+**To change:**
+- Model picks the wrong tool for some phrasing: adjust the routing rules in `prompts.py`, and
+  re-test several sentences, not only the one that failed.
+- New tool on the server: nothing to do here; it is converted and offered automatically (add a
+  routing rule only if the model doesn't pick it up).
+
+---
+
+## Step 2.4 — Run the tool the LLM asked for ✅
+
+**Goal:** complete the loop. A sentence goes in; the LLM chooses a tool; we run it on the MCP
+server; the LLM reads the result and answers. After this step a sentence really records an expense.
+
+**What we did** (in `src/expense_client/`):
+
+- **`agent.py`** — class `ExpenseAgent`, holding the LLM client, the connected MCP server, the
+  tool list and the conversation (`messages`). `await agent.ask(sentence)` runs the loop:
+
+  ```text
+  1. we → LLM      conversation + tools
+  2. LLM → we      "call add_expense {...}"      (a request)
+  3. we → server   tools/call add_expense {...}  (we run it)
+  4. server → we   the result
+  5. we → LLM      conversation + that result
+  6. LLM → we      plain text = final answer     (or another request: back to 3)
+  ```
+
+  The conversation grows by one message per step: `user` → `assistant` (with `tool_calls`) →
+  `tool` (the result, linked by `tool_call_id`) → `assistant` (text). The whole list is sent
+  each time, because the model has no memory.
+- **Checks before any tool runs** (`_run_tool_call`); the LLM's output is treated as untrusted:
+  1. the tool name must be one the server listed;
+  2. the arguments must be valid JSON, an object, and under 4,000 characters;
+  3. a tool the server marked `destructive_hint` (update, delete) needs a "y" from the human;
+  4. the server then validates the arguments again, as in Phase 1.
+  A failed check is returned to the LLM as text, so it can correct itself. At most 5 tool
+  rounds per sentence.
+- **`demo_agent.py`** (`python -m expense_client.demo_agent ["sentence" ...]`): runs sentences
+  as turns of one conversation against one server process, printing every tool call. Asks
+  `Allow delete_expense {...}? [y/N]` on the terminal; with no terminal the answer is no.
+
+**Verified** with the local model:
+
+| Sentence(s) | What happened |
+|---|---|
+| "I spent 850 rupees on dinner yesterday, paid by UPI." | `add_expense` ran; expense created, dated 30-11-2026; LLM confirmed it |
+| "Paid 1200 by card for an Uber to the airport today." | `add_expense` ran; TRAVEL, CARD |
+| "How much have I spent in total, and on what?" | `get_expenses` ran; LLM answered **₹2050**, listing both (correct) |
+| "Change the dinner amount to 950" (approved) | two rounds: `get_expenses`, then `update_expense` with the right id; amount 950 |
+| "Delete the shoes expense" (approved) | `delete_expense` with the right id; gone from the server |
+| "Delete my dinner expense" with no terminal to ask | not run; LLM told the user it was cancelled; expense still on the server |
+| "I will pay 500 for a movie on 25-12-2026 …" | server rejected the future date; LLM explained why and asked for a valid date |
+| final server state compared with the LLM's last listing | identical: one expense, Dinner 950 |
+
+The three default sentences took 29 s in total (about 10 s per sentence: two model calls each).
+
+Safety checks, tested with a fake server and fake model:
+
+| Bad request from the "LLM" | Result |
+|---|---|
+| tool `run_shell` | refused; server never contacted |
+| arguments not valid JSON / a list instead of an object / 5,000 characters long | refused; server never contacted |
+| `delete_expense`, human says no | not run; approval was asked |
+| a model that asks for tools forever | stopped after 5 rounds with a clear message |
+
+**Found while testing:**
+
+- For "Bought shoes for 3000 by card yesterday" the model called `get_expenses` first, then
+  `add_expense`. Correct result, one wasted round.
+- It filed a movie under TRAVEL instead of OTHER. Small models make such judgement mistakes;
+  the server can't catch them because TRAVEL is a valid category.
+- `update_expense` asks for approval too, because the server marks it destructive (it
+  overwrites). That follows the annotation exactly; whether it is too cautious is a design choice.
+- The conversation reached 29 messages after six sentences. It only ever grows, so a long
+  session would eventually exceed what the model can read. Not handled yet.
+
+**Key idea:** an "agent" is this loop and nothing more: ask the LLM, run what it requests, show
+it the result, repeat until it answers in words. The LLM supplies the understanding, MCP supplies
+the abilities, and the program in between holds the control.
+
+**Files:** `src/expense_client/agent.py`, `src/expense_client/demo_agent.py`.
+
+**Used by:** Step 2.5 wraps `ExpenseAgent` in an interactive chat.
+
+**To change:**
+- Which tools need permission: the rule is `destructive_hint` in `_run_tool_call`; the hint
+  itself is set on the server (`tools/*.py`).
+- More or fewer tool rounds: `MAX_TOOL_ROUNDS`.
+
+---
+
+## Step 2.5 — Interactive chat, and asking for missing details ✅
+
+**Goal:** a terminal chat where you type message after message against one server and one
+conversation; and when you leave out the amount or how you paid, you are **asked**, never
+guessed for.
+
+**Why a chat is needed even with a database later:** the database keeps *expenses* between runs.
+The chat keeps the *conversation*: without it the LLM can never ask a question and hear the
+answer, and "delete that one" has nothing to refer to.
+
+**What we did** (in `src/expense_client/`):
+
+- **`__main__.py`** (`python -m expense_client`, add `--trace` to see the tool calls): opens the
+  server once, then loops: read a line, `agent.ask()`, print the answer. Leave with `exit`,
+  `quit`, Ctrl+D or Ctrl+C. A failed model call prints one line and the chat stays open; a
+  server that can't start prints one line and exits 1.
+- **`grounding.py`** — class `ExpenseGrounding`: before `add_expense` runs, the **amount** and
+  the **payment method** must be found in the user's own recent words.
+  - Not there → the request is not run and the user gets a fixed question, e.g.
+    `How did you pay for "Groceries": UPI, cash or card?`
+  - Also tidies what the model wrote: `gpay`/`paytm`/`phonepe` → `UPI`, `cash` → `CASH`,
+    `credit card` → `CARD`; and if the user typed exactly one number or named exactly one
+    payment method, that is used whatever the model wrote.
+  - Once an expense is saved, the user's words are forgotten, so an earlier "by UPI" can't
+    excuse a guess for the next expense.
+- **`agent.py`** changes:
+  - all requests of a round are checked **before any runs**; if one has a missing detail, none
+    runs and the user is asked;
+  - when the user answers, the conversation is rewound and the original sentence plus the
+    answer are sent as **one message** (`"I spent 700 on groceries\\nAdditional detail from me:
+    cash"`). A bare "cash" confuses the small model; one complete sentence does not;
+  - the same joining happens when the model asked a question in its own words and the reply
+    is short (6 words or fewer);
+  - the conversation is trimmed to the latest 40 messages, cutting only at the start of a turn.
+
+**Verified** with the local model, whole conversations, comparing what the **server stored**:
+
+| Conversation | Stored | |
+|---|---|---|
+| "I spent 700 on groceries" | nothing; asked how paid | ✅ |
+| … then "cash" | 700 CASH | ✅ |
+| "I spent 700 on grocery today and paid 1500 bill electricity" | nothing; asked | ✅ |
+| … then "both by upi" | 700 UPI, 1500 UPI | ✅ |
+| "Bought a shirt for 1200 yesterday" → "card" | 1200 CARD | ✅ |
+| "I spent some money on shoes by card" → "2500" | 2500 CARD | ✅ |
+| "Lunch 300 gpay" / "Coffee 150 paytm" / "Movie tickets 600 with my credit card" | 300 UPI / 150 UPI / 600 CARD | ✅ |
+| "Dinner 850 by UPI" → "Taxi 400" | only the dinner; asked how the taxi was paid | ✅ |
+| … → "cash" → "How much did I spend in total?" | both; answer ₹1,250 | ✅ |
+| "I spent 700 on groceries" → "never mind, show me my expenses" | nothing; listed (empty) | ✅ |
+| update, delete, total across two expenses, greeting | as expected | ✅ |
+| "I spent some money on shoes" → "2500" → "upi" | **nothing**; the model went on asking for a date | ❌ |
+| "Lunch 300 cash and coffee 150 gpay" | **nothing**; asked how the coffee was paid although it was said | ❌ |
+
+Chat itself: a session of five typed messages behaved as in the table (ask → answer → saved,
+total ₹1,000, delete refused when nobody could approve); bad time zone → one clean line, exit 1;
+model unreachable → one clean line and the chat continues; Ctrl+D → `Bye.`
+
+**Found while testing: instructions alone could not make the small model ask.**
+
+| Approach | Result |
+|---|---|
+| Existing instruction "only ask when a detail is truly missing" | invented CARD/UPI in 4 of 5 sentences with no payment method |
+| Stricter wording | still invented it; also sent amount `0` |
+| Stricter wording + an example | asked correctly, but lost alias handling |
+| + aliases and more examples | broke sentences that had worked ("…paid by UPI" was now asked how it was paid; update/delete stopped looking up the id) |
+| **Check in code (`grounding.py`), instructions unchanged** | reliable: the table above |
+
+Every rewording fixed some sentences and broke others. A rule that must always hold belongs in
+code, not in a request to the model.
+
+**Known limits:**
+
+- The two ❌ rows: two missing details answered one at a time, and two different payment
+  methods in one sentence. In both cases nothing wrong is saved; the user is asked more than needed.
+- The check matches words, so "2k" or "two hundred" are not recognised as amounts, and it knows
+  only the payment words listed in `PAYMENT_WORDS`.
+- `grounding.py` knows about `add_expense` specifically. A new server tool with user-only
+  facts would need its own check.
+- Category mistakes (movie → TRAVEL) are judgement errors and remain possible.
+
+**Key idea:** let the model do what only a model can (understand a sentence, choose a tool),
+and let code enforce what must never go wrong (which facts may be saved, what needs permission).
+
+**Files:** `src/expense_client/__main__.py`, `grounding.py`, `agent.py`, `demo_agent.py`.
+
+**Used by:** this completes Phase 2. PostgreSQL (next) changes only the server's repository.
+
+**To change:**
+- More payment words or a new method: `PAYMENT_WORDS` in `grounding.py` (a new method also
+  needs the server's `PaymentMethod` enum, Step 1.5).
+- Always show tool calls: make `--trace` the default in `__main__.py`.
+- Longer memory: `MAX_HISTORY_MESSAGES` in `agent.py`.
+
+---
+
+## Phase 2 complete
+
+| Run | Command |
+|---|---|
+| The model (own terminal, leave running) | `.venv/bin/python -m expense_client.local_model` |
+| The chat | `.venv/bin/python -m expense_client` (`--trace` to see tool calls) |
+
+**Cleanup (01-12-2026):** the four step demos (`demo_tools.py`, `demo_llm.py`,
+`demo_tool_choice.py`, `demo_agent.py`) were **deleted** at the user's request once the chat
+replaced them. Steps 2.1–2.4 above still describe them as they were when written; their
+commands no longer exist. The `[y/N]` permission question moved from `demo_agent.py` into
+`__main__.py`. The package is now: `__main__.py`, `agent.py`, `connection.py`, `grounding.py`,
+`llm.py`, `local_model.py`, `prompts.py`, `settings.py`, `tool_format.py`.
+
+## Change (01-12-2026) — Description is optional
+
+**Why:** the user asked that an expense can be saved without saying what it was for.
+
+**What changed** (server only; revises Steps 1.5, 1.6, 1.9, 1.11):
+
+- `schemas/expense_schema.py`: the `Description` type lost its `min_length=1`, so it is now 0–200
+  characters (still trimmed). `AddExpenseInput.description` defaults to `""`.
+- `models/expense.py`: `Expense.description` defaults to `""`. Empty means "none given".
+- `tools/add_expense.py`: `description` has the default `""` and moved to the end of the
+  parameter list (Python wants parameters with defaults last). The default is what removes it
+  from the schema's `required` list. The tool description now says it is optional.
+- `tools/update_expense.py`: sending `description: ""` now clears a description.
+
+**Verified** (in-memory MCP client, then the chat):
+
+| Check | Result |
+|---|---|
+| `tools/list` | `required` = amount, category, payment_method, expense_date |
+| add with no description / `""` / spaces only | saved with `description: ""` |
+| add with `"  Lunch "` | saved as `Lunch` |
+| 201 characters | still rejected |
+| update: set `"Tea"`, then clear with `""`, then change only the amount | set, cleared, left as it was |
+| add with no amount | still rejected |
+| chat: "I spent 300 by cash" | saved, no description, category OTHER, no question asked |
+| chat: "Lunch 450 gpay" | saved with description "Lunch" |
+| chat: "spent 200" → "upi" | asked how it was paid, then saved without a description |
+
+**Still required from the user:** the amount and how it was paid (`grounding.py`). Category and
+date are filled in by the model (date defaults to today).
+
+**Key idea:** in the MCP SDK a tool argument is optional exactly when its Python parameter has a
+default value; that single fact drives both the validation and the schema clients see.
+
+---
+
+## Next — PostgreSQL in Docker ⏳
+
+**Goal:** replace the server's in-memory repository with PostgreSQL so expenses survive closing
+the chat. Only `repositories/expense_repository.py` (plus configuration) should change. Note the
+8 GB memory limit: Docker Desktop and the local model together may be tight.

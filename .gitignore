@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
+
+# Secrets (e.g. the Hugging Face token). Never commit these.
+.env
+.env.*
